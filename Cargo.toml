@@ -6,10 +6,9 @@ edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-# vdso_helper = { path = "../vdso_crate_template/vdso_helper", features = [
-#     "log",
-# ] }
-vdso_helper = { git = "https://github.com/rosy233333/vdso_crate_template.git", rev = "5ed6e9c074e6cf803ca68d642ec075f2cb2ec3d3", features = [
+# VD-04 审核：上游 PR #16 已合并 unsafe 导出/日志修复，切回原上游并固定最新合并提交。
+# 与独立验证构建器使用同一来源和 revision；该提交源码与原 fork 修复版一致。
+vdso_helper = { git = "https://github.com/rosy233333/vdso_crate_template.git", rev = "dca791d9f56ff5af3186a98d84e1ac0960b6f9d1", features = [
     "log",
 ] }
 spin = { version = "0.10", default-features = false, features = [
@@ -18,13 +17,12 @@ spin = { version = "0.10", default-features = false, features = [
 ] }
 lazyinit = "0.2.2"
 heapless = "0.9.2"
-kernel_guard = "0.2"
+# C1 审核：移除 kernel_guard 直接依赖；共享代码改用 Irq vtable，只有 OS 实现依赖架构 IRQ。
+# 依据：doc/design/irq-interface.md「规则与不变量」I-01。
 
 [build-dependencies]
-# vdso_helper = { path = "../vdso_crate_template/vdso_helper", features = [
-#     "log",
-# ] }
-vdso_helper = { git = "https://github.com/rosy233333/vdso_crate_template.git", rev = "5ed6e9c074e6cf803ca68d642ec075f2cb2ec3d3", features = [
+# VD-04 审核：build.rs 与库本体同步使用已合并修复的上游固定版本。
+vdso_helper = { git = "https://github.com/rosy233333/vdso_crate_template.git", rev = "dca791d9f56ff5af3186a98d84e1ac0960b6f9d1", features = [
     "log",
 ] }
 

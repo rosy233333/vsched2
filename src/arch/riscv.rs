@@ -209,9 +209,11 @@ macro_rules! set_user_pre_stack {
     };
 }
 
+#[cfg(any())] // C8-05/06 审核：旧 s1/s2 调度入口保留、不参与链接。
 global_asm!(
     r#"
-    .globl raw_trap_entry, raw_thread_entry, raw_run_task, raw_kschedule
+    # C6-07：增加独立 K 恢复入口，选择分支由 C8 接入，不复用 raw_run_task。
+    .globl raw_trap_entry, raw_thread_entry, raw_run_task, raw_kschedule, raw_run_shadow_task
 
     # 调度循环中使用的寄存器（均为callee-saved）及其含义：
     # - s1: 代表当前特权级，1为用户态，0为内核态。
@@ -228,11 +230,13 @@ global_asm!(
     # - a1: 代表（trap后的）当前特权级，1为用户态，0为内核态。
     raw_trap_entry:
         mv s1, a1
+        # C6-05：已切到空的 trap 调度栈；不能沿用被中断用户寄存器中的 s2。
+        li s2, 0
         # `trap_entry`为`schedule_loop.rs`中的rust函数。
         # 参数：
         # - a0: trap类型，与os传入的参数格式相同。
         # - a1: 代表当前特权级，1为用户态，0为内核态。
-        # - a2: 旧的 sscratch 值（预保存栈基址），供栈回收使用。
+        # C6-05：OS 在此入口前保留 trap 前域并把现场保存到 K/当前内核任务；不传 a2。
         # 返回值：
         # - a0: 下一步的跳转目标
         #   - 1: kschedule
@@ -344,6 +348,12 @@ global_asm!(
         # 不可达
         .word 0x00000000
 
+    # C6-07：C8 Ready 分支先设置 CURRENT_TASK=K，传本循环的栈状态，不得直接 run_task(K)。
+    raw_run_shadow_task:
+        mv a0, s2
+        call run_shadow_task
+        .word 0x00000000
+
     raw_krun_utask:
         # `krun_utask`为`schedule_loop.rs`中的rust函数。
         # 不会从该函数返回。
@@ -354,6 +364,43 @@ global_asm!(
         # 不可达
         .word 0x00000000
         
+"#
+);
+
+// C8-05 审核：非返回 naked 切栈不访问编译器旧栈帧，不把返回地址带到新栈。
+#[unsafe(naked)]
+pub(crate) unsafe extern "C" fn switch_stack(_sp: usize, _next: extern "C" fn() -> !) -> ! {
+    core::arch::naked_asm!("mv sp, a0", "mv s0, zero", "jr a1");
+}
+
+global_asm!(
+    r#"
+    # C8-06 审核：入口只跳转，不在新栈上遗留外层 Rust/C 返回帧。
+    .globl raw_trap_entry, raw_thread_entry, raw_run_task, raw_kschedule, raw_uschedule, raw_run_shadow_task
+    .type raw_trap_entry, @function
+    .type raw_thread_entry, @function
+    .type raw_run_task, @function
+    .type raw_kschedule, @function
+    .type raw_uschedule, @function
+    .type raw_run_shadow_task, @function
+    raw_trap_entry:
+        tail trap_entry
+    raw_thread_entry:
+        tail thread_entry
+    raw_run_task:
+        tail run_task
+    raw_kschedule:
+        call kschedule
+        beqz a0, raw_run_task
+        li t0, 1
+        beq a0, t0, c8_enter_user
+        tail run_shadow_task
+    c8_enter_user:
+        tail enter_user
+    raw_uschedule:
+        tail uschedule
+    raw_run_shadow_task:
+        tail run_shadow_task
 "#
 );
 
@@ -370,7 +417,7 @@ pub(crate) fn assert_disable_irq(info: &str) {
     );
 }
 
-/// 在调度器没有可运行任务时临时打开本地中断并等待。
+/// C9-06 审核：最终复查后在 SIE=0 下等待，唤醒后才允许派发 pending IRQ。
 ///
 /// 调用前后中断均为关闭状态。真实中断会通过OS trap入口非局部地重新进入调度器
 #[inline]
@@ -379,8 +426,10 @@ pub(crate) fn wait_irqs() {
     assert_disable_irq("before wait_irqs");
     unsafe {
         asm!(
-            "csrsi sstatus, 2",
             "wfi",
+            // RISC-V WFI 可被局部使能的中断唤醒而无须 SIE=1；OS 保持定时源使能。
+            "csrsi sstatus, 2",
+            "nop",
             "csrci sstatus, 2",
             options(nostack),
         );

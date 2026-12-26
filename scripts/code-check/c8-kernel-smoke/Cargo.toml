@@ -1,0 +1,22 @@
+[package]
+name = "c8-kernel-smoke"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+vsched2 = { path = "../../..", features = ["vdso_only"] }
+
+# C9-07 审核：同一最小内核可选 idle/定时 trap 场景，默认仍保留 C8 协作式回归。
+[features]
+c9-idle = []
+# C10-07：先执行生命周期 API 核验，再走已验证的 idle/定时路径。
+c10-lifecycle = ["c9-idle"]
+
+[profile.dev]
+panic = "abort"
+opt-level = 2
+
+[profile.release]
+panic = "abort"
+opt-level = 2

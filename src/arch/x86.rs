@@ -32,6 +32,124 @@
 
 use core::arch::global_asm;
 
+// C8-05 审核：SysV 新栈按函数入口要求构造返回槽；续行永不返回。
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+pub(crate) unsafe extern "C" fn switch_stack(_sp: usize, _next: extern "C" fn() -> !) -> ! {
+    core::arch::naked_asm!(
+        "mov rsp, rdi",
+        "sub rsp, 8",
+        "mov qword ptr [rsp], 0",
+        "xor rbp, rbp",
+        "jmp rsi"
+    );
+}
+#[cfg(target_arch = "x86")]
+#[unsafe(naked)]
+pub(crate) unsafe extern "C" fn switch_stack(_sp: usize, _next: extern "C" fn() -> !) -> ! {
+    core::arch::naked_asm!(
+        "mov eax, [esp + 4]",
+        "mov edx, [esp + 8]",
+        "mov esp, eax",
+        "sub esp, 4",
+        "mov dword ptr [esp], 0",
+        "xor ebp, ebp",
+        "jmp edx"
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+global_asm!(
+    r#"
+    # C8-06 审核：保持既有 OS trap 的 ax/bx 传参约定，其余入口使用 C ABI。
+    .globl raw_trap_entry, raw_thread_entry, raw_run_task, raw_kschedule, raw_uschedule, raw_run_shadow_task
+    # C8-06 审核：导出扫描按 ELF FUNC 识别入口，不能只保留默认 NOTYPE。
+    .type raw_trap_entry, @function
+    .type raw_thread_entry, @function
+    .type raw_run_task, @function
+    .type raw_kschedule, @function
+    .type raw_uschedule, @function
+    .type raw_run_shadow_task, @function
+    raw_trap_entry:
+        mov rdi, rax
+        mov rsi, rbx
+        jmp trap_entry
+    raw_thread_entry:
+        jmp thread_entry
+    raw_run_task:
+        jmp run_task
+    raw_uschedule:
+        jmp uschedule
+    raw_run_shadow_task:
+        jmp run_shadow_task
+    raw_kschedule:
+        sub rsp, 8
+        call kschedule
+        add rsp, 8
+        test rax, rax
+        jz raw_run_task
+        cmp rax, 1
+        je enter_user
+        jmp run_shadow_task
+"#
+);
+#[cfg(target_arch = "x86")]
+global_asm!(
+    r#"
+    .globl raw_trap_entry, raw_thread_entry, raw_run_task, raw_kschedule, raw_uschedule, raw_run_shadow_task
+    # C8-06 审核：与 RV64/x86_64 相同，显式提供函数类型供生成器识别。
+    .type raw_trap_entry, @function
+    .type raw_thread_entry, @function
+    .type raw_run_task, @function
+    .type raw_kschedule, @function
+    .type raw_uschedule, @function
+    .type raw_run_shadow_task, @function
+    raw_trap_entry:
+        sub esp, 4
+        push ebx
+        push eax
+        call trap_entry
+        ud2
+    raw_thread_entry:
+        jmp thread_entry
+    raw_run_task:
+        jmp run_task
+    raw_uschedule:
+        jmp uschedule
+    raw_run_shadow_task:
+        jmp run_shadow_task
+    raw_kschedule:
+        sub esp, 12
+        call kschedule
+        add esp, 12
+        test eax, eax
+        jz raw_run_task
+        cmp eax, 1
+        je enter_user
+        jmp run_shadow_task
+"#
+);
+
+pub(crate) fn assert_disable_irq(info: &str) {
+    let flags: usize;
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("pushfq", "pop {}", out(reg) flags);
+        #[cfg(target_arch = "x86")]
+        core::arch::asm!("pushfd", "pop {}", out(reg) flags);
+    }
+    assert_eq!(flags & (1 << 9), 0, "IRQ must be disabled: {info}");
+}
+
+// C9-06 审核：STI 的中断屏蔽窗口覆盖紧随的 HLT，不能先开中断再普通调用等待。
+pub(crate) fn wait_irqs() {
+    assert_disable_irq("before idle wait");
+    unsafe {
+        core::arch::asm!("sti", "hlt", "cli", options(nostack));
+    }
+    assert_disable_irq("after idle wait");
+}
+
 // /// 全局宏定义，用于兼容32位和64位的差异
 // #[cfg(target_arch = "x86")]
 // global_asm!(
@@ -331,7 +449,7 @@ macro_rules! set_pre_stack {
     };
 }
 
-#[cfg(target_arch = "x86")]
+#[cfg(any())] // C8-05/06 审核：旧 s1/s2 风格循环保留、不编译。
 global_asm!(
     r#"
     .globl raw_trap_entry, raw_thread_entry, raw_run_task, raw_kschedule
@@ -494,7 +612,7 @@ global_asm!(
 "#
 );
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any())] // C8-05/06 审核：旧 x86_64 循环保留、不编译。
 global_asm!(
     r#"
     .globl raw_trap_entry, raw_thread_entry, raw_run_task, raw_kschedule

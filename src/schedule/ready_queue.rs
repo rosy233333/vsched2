@@ -1,122 +1,62 @@
-//! 就绪队列，实现为一个事件源
-
-use core::sync::atomic::{AtomicU64, Ordering};
+//! C3-02 审核：直接方法替代 EventSource，队列和位图由 Scheduler 的同一把锁保护。
+//! 依据：B2 E-03、C3 实施记录；本层不取任务状态锁、不修改 TaskState。
 
 use heapless::Deque;
-use spin::mutex::Mutex;
 
-use crate::{
-    interface::{Task, TaskVirtImpl, HIGHEST_PRIORITY, LOWEST_PRIORITY, READY_QUEUE_SIZE},
-    schedule::event_source::EventSource,
-};
+use crate::{Task, TaskVirtImpl, HIGHEST_PRIORITY, LOWEST_PRIORITY, READY_QUEUE_SIZE};
 
 const PRIORITY_LEVELS: usize = (LOWEST_PRIORITY - HIGHEST_PRIORITY) as usize + 1;
 
-fn highest_one(bitmap: u64) -> Option<usize> {
-    let mut index = 63;
-    loop {
-        if bitmap & (1u64 << index) != 0 {
-            return Some(index);
-        }
-        if index == 0 {
-            return None;
-        }
-        index -= 1;
-    }
-}
-
 pub(crate) struct ReadyQueue {
-    /// index = priority - HIGHEST_PRIORITY
-    queues: [Mutex<Deque<&'static TaskVirtImpl, READY_QUEUE_SIZE>>; PRIORITY_LEVELS],
-    /// 最高优先级（HIGHEST_PRIORITY）安排在最高位（2^63），依次顺延
-    ///
-    /// 2^(63-PRIORITY_LEVELS)位（有效位之后的第一位）恒为1，之后的每位恒为0。
-    ///
-    /// 有效值：[2^(63-PRIORITY_LEVELS), 2^64-2^(63-PRIORITY_LEVELS)]
-    prio_bitmap: AtomicU64,
+    queues: [Deque<&'static TaskVirtImpl, READY_QUEUE_SIZE>; PRIORITY_LEVELS],
+    // C3-02 审核：低位对应较高优先级；0 明确表示空，支持恰好 64 级而不占哨兵位。
+    bitmap: u64,
 }
 
 impl ReadyQueue {
     pub(crate) const fn new() -> Self {
-        assert!(PRIORITY_LEVELS <= 64);
-        let bitmap_init: u64 = if PRIORITY_LEVELS <= 63 {
-            1 << (63 - PRIORITY_LEVELS)
-        } else {
-            0
-        };
+        assert!(LOWEST_PRIORITY >= HIGHEST_PRIORITY && PRIORITY_LEVELS <= 64);
         Self {
-            queues: [const { Mutex::new(Deque::new()) }; PRIORITY_LEVELS],
-            // hightest_prio: AtomicIsize::new(LOWEST_PRIORITY + 1),
-            prio_bitmap: AtomicU64::new(bitmap_init),
+            queues: [const { Deque::new() }; PRIORITY_LEVELS],
+            bitmap: 0,
         }
     }
 
     pub(crate) fn push_task(
-        &self,
+        &mut self,
         task: &'static TaskVirtImpl,
     ) -> Result<(), &'static TaskVirtImpl> {
-        // 放入队列 -> 更新优先级
-        let prio = task.priority();
-        self.queues[(prio - HIGHEST_PRIORITY) as usize]
-            .lock()
-            .push_back(task)?;
-        self.prio_bitmap
-            .fetch_or(1 << (63 - prio + HIGHEST_PRIORITY), Ordering::AcqRel);
+        let priority = task.priority();
+        // C3-02 审核：非法优先级也返还原引用，不越界访问、不丢任务；容量仍按优先级计。
+        if !(HIGHEST_PRIORITY..=LOWEST_PRIORITY).contains(&priority) {
+            return Err(task);
+        }
+        let index = (priority - HIGHEST_PRIORITY) as usize;
+        self.queues[index].push_back(task)?;
+        self.bitmap |= 1u64 << index;
         Ok(())
     }
-}
 
-impl EventSource for ReadyQueue {
-    fn hightest_priority(&self, _cpu_id: usize) -> isize {
-        let bitmap = self.prio_bitmap.load(Ordering::Acquire);
-        let highest_one_index = highest_one(bitmap).map_or(-1, |i| i as isize);
-        63 + HIGHEST_PRIORITY - highest_one_index
-    }
-
-    fn take_task(&self, _cpu_id: usize) -> (*const (), isize) {
-        // let original_prio = self.hightest_prio.load(Ordering::Acquire);
-        // let mut prio = original_prio;
-        let mut prio = HIGHEST_PRIORITY;
-        while prio <= LOWEST_PRIORITY {
-            let queue = &self.queues[(prio - HIGHEST_PRIORITY) as usize];
-            let res = queue.lock().pop_front();
-            if let Some(task) = res {
-                // 更新优先级
-                // 这里反正用了锁，因此把检查两次改成一直持有锁
-                // let next_prio = if queue.lock().is_empty() {
-                //     let new_bitmap = self
-                //         .prio_bitmap
-                //         .fetch_and(!(1 << (63 - prio + HIGHEST_PRIORITY)), Ordering::AcqRel);
-                //     // 再次检查队列为空，避免期间队列中插入了任务，但在位图上的置位被上文的fetch_and覆盖
-                //     if queue.lock().is_empty() {
-                //         let highest_one_index = highest_one(new_bitmap).map_or(-1, |i| i as isize);
-                //         63 + HIGHEST_PRIORITY - highest_one_index
-                //     } else {
-                //         self.prio_bitmap
-                //             .fetch_or(1 << (63 - prio + HIGHEST_PRIORITY), Ordering::AcqRel);
-                //         prio
-                //     }
-                // } else {
-                //     prio
-                // };
-                let guard = queue.lock();
-                let next_prio = if guard.is_empty() {
-                    let new_bitmap = self
-                        .prio_bitmap
-                        .fetch_and(!(1 << (63 - prio + HIGHEST_PRIORITY)), Ordering::AcqRel);
-                    let highest_one_index = highest_one(new_bitmap).map_or(-1, |i| i as isize);
-                    63 + HIGHEST_PRIORITY - highest_one_index
-                } else {
-                    prio
-                };
-                drop(guard);
-                return (task.to_ptr(), next_prio);
-            } else {
-            }
-            prio += 1;
+    pub(crate) fn pop_task(&mut self) -> Option<&'static TaskVirtImpl> {
+        if self.bitmap == 0 {
+            return None;
         }
-        (core::ptr::null(), prio)
+        let index = self.bitmap.trailing_zeros() as usize;
+        let task = self.queues[index]
+            .pop_front()
+            .expect("ready bitmap without task");
+        if self.queues[index].is_empty() {
+            // C3-02 审核：清位与出队共用锁；摘要读取清位后的值，不用 fetch_and 的旧值。
+            self.bitmap &= !(1u64 << index);
+        }
+        Some(task)
     }
 
-    const IS_PRIO_PER_CPU: bool = false;
+    pub(crate) fn hightest_priority(&self) -> isize {
+        if self.bitmap == 0 {
+            LOWEST_PRIORITY + 1
+        } else {
+            HIGHEST_PRIORITY + self.bitmap.trailing_zeros() as isize
+        }
+    }
 }

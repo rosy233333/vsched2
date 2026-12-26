@@ -12,12 +12,12 @@ applies_to:
 
 # 调度模块重构计划
 
-> 当前处于阶段 C：阶段 A（设计收束）和阶段 B（差异分析）已完成，C0 已评审，计划已置为 `active`；Q-076 需在 C2 收敛；C1+ 尚未开始。A 阶段 design 已标 `decided`；合入的 `task-model/design.md` 是补充材料，不属于 C 前置；Q-019、Q-058–Q-067、Q-069–Q-075、Q-077–Q-078 已全部关闭；Q-076 open（状态/action 无锁访问收敛）。
+> 当前处于阶段 C：A/B 和 C0 评审已完成；C1～C10 已提供库内代码供审核，初始化/正常注销也已接入最小内核测试。正式设计/契约同步及 OS 端到端验收仍未完成，计划保持 active。各切片的验证范围见实施记录，历史阶段描述不能代替当前问题记录。
 
 ## 背景与目标
 
 - A 阶段已把 `design/scheduling-loop/design.md` 从旧 D-001 重写为影子任务路径，并与其他设计一起标为 `decided`；B 阶段已完成新设计与现行代码的差异分析。
-- A1 已设计 `Irq` 接口替代共享代码中的编译时 `kernel_guard`；代码实施尚未开始。
+- A1 已设计 `Irq` 接口替代共享代码中的编译时 `kernel_guard`，库侧已在 C1 实施；OS 注册及硬件联调见 C1 实施记录。
 - trap/通信、可重入和栈的 A/B 设计已收束；idle/时钟中断唤醒由 Q-017 覆盖；Q-019 已在本次范围关闭（删除 VVAR 中的 `KERNEL_SCHEDULER`/`KERNEL_STACKS`，改为内核私有数据）；Q-028/Q-047 延期。
 - 非目标：本文档不在计划阶段改代码；不重复 design/reference 的完整论证；不把未定设计写成可执行步骤。
 
@@ -137,7 +137,7 @@ applies_to:
 - 每个设计差异有代码锚点：已完成（B1）。
 - 接口变更表可评审：已完成（B2）；Q-019、Q-058–Q-067、Q-069–Q-075、Q-077–Q-078 已全部关闭；Q-076 open（状态/action 无锁访问收敛）。
 - 能按依赖把改动分组，并说明每组如何验证：已完成（B3/B4）。
-- 未完成项：无设计缺口；C0 已完成评审；C1+ 尚未开始。
+- B 阶段未留下阻塞实施的设计缺口；C0 已完成评审，当前实施进度见下文“当前状态”。
 
 ## 阶段 C：切片生成与实施
 
@@ -173,12 +173,22 @@ applies_to:
 
 ## 当前状态
 
-- 当前所在：阶段 C：C0 已完成评审，C1+ 尚未开始；B 产出见 [B1](../../analysis/scheduler-refactor/b1-path-mapping.md)–[B4](../../analysis/scheduler-refactor/b4-validation.md)。
+- C10 已提供代码供审核，见 [C10 实施记录](c10-lifecycle.md)：主次核一次性启动、构造后发布进程、只读 user_init、正常 process_drop 的可见残留检查及单次 VSpace 登记引用释放。66 项累计主机测试、RV64 单核/四核配置、x86_64 接口、完整 vDSO/生成 API 和最小内核生命周期通过；CPU_NUM=1/4 的 QEMU 各仅一个 hart。新增 occupied 改变 VVAR 布局，需成套重建；未实现强制退出/外部取消，也未替代 OS 验收。
+
+- C9 已提供代码供审核，见 [C9 实施记录](c9-idle.md)：OS 创建并登记 per-CPU idle，模块选择/等待/恢复，idle 与 K 不入普通队列；旧等待槽已删除，VVAR 需重建。60 项累计主机测试、vDSO/生成接口通过；同一最小内核 CPU_NUM=1/4 均验证最终复查撤销睡眠、idle Thread 恢复、两轮定时 trap/handler/sret 和工作重新被选择，各只运行一个 hart。正式设计和 OS 契约待审核后统一同步，不提前宣告完整 OS 或多核验收通过。
+
+- C8 已提供代码供审核，详见 [C8 实施记录](c8-scheduling-loop.md)：内核/用户选择边界、接收搬运、单一就绪摘要、真实离栈后发布/回收、独立 K 现场及线程返回 IRQ 包装已接线。Stack/Context 注册表和 VVAR 布局变化须成套重建；旧大段代码停用保留在 src/legacy。真实 RISC-V 最小内核在 CPU_NUM=1/4 两种配置均执行通过协程→Thread 让权→另一任务→Thread 恢复→协程返回/退出闭环，两次都只启动一个 hart。不是完整用户、多核、动态 .so 或既有 OS 适配通过；下列旧阶段描述仅表示当时的阶段验证，当前未解决项以问题记录为准。
+
+- 当前所在：阶段 C；C1～C4 已提供库内修改与验证，C5 的接收队列/发送入口、共享等待、批处理计数及失败重投基础代码已实施，协议一致性和适用范围仍待审核。补修 UserData 参数、本地队列复用并固定 template fork 后，34 项主机测试、四核 RISC-V 编译、vDSO 导出及生成 API 编译通过；接收搬运与进程选择仍属 C8。当前未解决项统一见 [问题记录](实现过程问题记录.md)，沿用 R-001～R-020 编号，解决项移除。B 产出见 [B1](../../analysis/scheduler-refactor/b1-path-mapping.md)–[B4](../../analysis/scheduler-refactor/b4-validation.md)。
+- C6 已实现并供审核：K 只在内核私有 per-CPU 槽登记，用户 trap 不访问 U 的 TCB，TrapItem 携带 is_shadow；提供独立恢复与离栈后回收交接。39 项主机测试、四核 RISC-V 编译、vDSO 链接/新增导出检查、生成 API 编译通过。普通 trap 的 C7 门禁保留；未改 OS，未通过端到端 S2。详见 [C6 记录](c6-shadow-task.md)。
+- C6 逐图复核：核心归属/身份交接符合设计，K 保存栈与调度栈的对应关系尚不能验收；现有测试未执行 main_loop 的真实栈路径。C7 handler 之外还需 C8 选择规则才可开放完整用户 trap，见 [复核](c6-shadow-task.md#代码与流程图复核)。template 已切回合并 PR #16 的原上游固定提交 dca791d，最小验证通过；本轮未改调度代码。
+- C7 已提供库内代码供审核：固定 handler 登记、固定队列绑定、空队列等待和提前唤醒、handle 0/1/-1 消费、complete_trap 完成发布；删除 new_handler。47 项主机测试、四核 RISC-V 编译、vDSO 导出/生成 API 及状态访问检查通过。普通 trap 仍未开放；子服务任务和实际恢复待 OS/C8 验证，详见 [C7 记录](c7-trap-handler.md)。
 - Q-019、Q-058–Q-067、Q-069–Q-075、Q-077–Q-078 已全部关闭；Q-076 open；A 阶段 design 已标 `decided`，合入的 `task-model/design.md` 是补充材料，不属于 C 前置。
-- C0 已完成评审，计划已置为 `active`；C1+ 尚未开始；按 C0 清单实施。
+- [C0 清单](c0-slices.md) 本轮补充了已定设计的实施/验收点，保持 C1～C10 编号；不因原计划未逐项展开而重开已关闭 Q。
 - 已关闭的相关 Q：Q-007、Q-018、Q-019、Q-048、Q-049、Q-050、Q-051、Q-052、Q-053、Q-054、Q-055、Q-058、Q-059、Q-060、Q-061、Q-062、Q-063、Q-064、Q-065、Q-066、Q-067、Q-069、Q-070、Q-071、Q-072、Q-073、Q-074、Q-075、Q-077、Q-078。
 - 延期 Q：Q-028、Q-047；不阻塞 B 或 C，但 Q-047 会影响删除事件源后的初始化合并。
-- C0 已完成；C1+ 按切片实施。
+- 实施记录：[C1](c1-irq.md)、[C2](c2-task-interface.md)、[C3](c3-ready-queue.md)、[C4](c4-per-cpu-stacks.md)、[C5](c5-receive-queue.md)、[C1～C5 已定问题修正](c1-c5-followups.md)；跨阶段检查统一见 [实现过程问题记录](实现过程问题记录.md)。实际换栈/所有权时序仍在 C8，C4 只落实池/锁隔离及私有化；C5 队列尚未接入 C8 的搬运/进程选择。
+- C6 的接口、数据结构、注释编号和验证边界见 [c6-shadow-task.md](c6-shadow-task.md)；其余调度入口的统一栈交接仍在 C8/R-002。
 
 ## OS 适配（独立工作流）
 

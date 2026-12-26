@@ -1,0 +1,9 @@
+[package]
+name = "vsched2-c1-vdso-check"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# VD-04 审核：PR #16 已合并，与主仓 helper 同步切回原上游的固定合并提交。
+build_vdso = { git = "https://github.com/rosy233333/vdso_crate_template.git", rev = "dca791d9f56ff5af3186a98d84e1ac0960b6f9d1" }

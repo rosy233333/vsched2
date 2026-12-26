@@ -7,7 +7,6 @@ applies_to:
   - src/schedule
   - src/stack
 ---
-
 # 内核影子任务
 
 > 目标设计，不是已实现代码。核心选择由 [D-004](../decisions/0004-kernel-shadow-task.md)（accepted）确定；D-001 已被 D-004 取代。Q-049 已选择直接恢复 per-CPU K；Q-051/Q-052 不实现内核影子任务和内核态可重入；Q-050 已关闭：循环外 API 已审计，K 槽由 handler 参数传递，休眠 CPU 由时钟中断唤醒，handler 的 trap 队列 cpuid 固定。
@@ -29,7 +28,6 @@ applies_to:
 - 分析用户任务在调度器外/调度器内被中断时的状态和唤醒影响。
 
 **非目标**：不设计调度器数据结构的无锁化（Q-053 暂不实现）；不实现抢占；不实现内核态可重入（Q-052）；不写实现步骤。
-
 
 ## 设计
 
@@ -64,11 +62,11 @@ U 被中断 → K 保存上下文 → trap_handler → 直接恢复 K → U 继�
 
 K 的 `TaskState` 同时表示 trap 处理状态和 K 的生命周期：
 
-| `TaskState` | 含义 | 进入条件 | 调度行为 |
-|---|---|---|---|
-| `Blocked` | K 已产生，trap 尚未处理完成 | U 被中断，K 创建/复用后 | 只选择内核态任务，不返回用户态 |
-| `Ready` | trap 处理已完成，K 可恢复 U | handler 或子服务任务完成 | 优先恢复 K，返回用户态 |
-| `Running` | U 正在运行 / K 已释放，逻辑上“没有 K” | `run_shadow_task` 恢复 U 时 | 正常调度 |
+| `TaskState` | 含义                                    | 进入条件                      | 调度行为                       |
+| ------------- | --------------------------------------- | ----------------------------- | ------------------------------ |
+| `Blocked`   | K 已产生，trap 尚未处理完成             | U 被中断，K 创建/复用后       | 只选择内核态任务，不返回用户态 |
+| `Ready`     | trap 处理已完成，K 可恢复 U             | handler 或子服务任务完成      | 优先恢复 K，返回用户态         |
+| `Running`   | U 正在运行 / K 已释放，逻辑上“没有 K” | `run_shadow_task` 恢复 U 时 | 正常调度                       |
 
 - **状态迁移**：`Blocked → Ready → Running（无 K）`；下一次 trap 复用同一个 per-CPU K 时，重新从 `Blocked` 开始。
 - **U 的暂停状态**：由 K 的 `TaskState` 表示；U 不在任何核心上运行，也不在就绪/阻塞队列中。
@@ -86,7 +84,7 @@ K 的 `TaskState` 同时表示 trap 处理状态和 K 的生命周期：
 - 有 K 但未处理完成（`TaskState == Blocked`）：只选择内核态任务，不返回用户态，避免用户态再次中断又创建新的 K；
 - 没有 K（`TaskState == Running`）：正常调度。
 
-详细调度流程见 [kschedule 图](<scheduling-loop/任务切换模型-kschedule（0003新版）.drawio>)。
+详细调度流程见 [kschedule 图](scheduling-loop/任务切换模型-kschedule（0003新版）.drawio)。
 
 #### 路径/时序
 
@@ -99,7 +97,7 @@ K 的 `TaskState` 同时表示 trap 处理状态和 K 的生命周期：
 7. 内核调度循环优先直接恢复 K（Q-049）：在`run_shadow_task`中，`CURRENT_TASK = U`，K 变为 `Running`（无 K），调用 `K.restore_trap_context()` 恢复 U 的上下文；地址空间已在 `kschedule` 的 K `Ready` 分支切换。
 8. U 继续运行。
 
-详细路径见[全局调度循环图](<scheduling-loop/任务切换模型-全局简化图（0003新版）.drawio>)[trap入口图](<scheduling-loop/任务切换模型-trap入口（0003新版）.drawio>)、[trap_entry 图](<scheduling-loop/任务切换模型-trap_entry（0003新版）.drawio>)、[kschedule 图](<scheduling-loop/任务切换模型-kschedule（0003新版）.drawio>)、[trap_handler 图](<scheduling-loop/任务切换模型-trap_handler（0003新版）.drawio>)、[run_shadow_task 图](<scheduling-loop/任务切换模型-run_shadow_task（0003新版）.drawio>)
+详细路径见[全局调度循环图](scheduling-loop/任务切换模型-全局简化图（0003新版）.drawio)[trap入口图](scheduling-loop/任务切换模型-trap入口（0003新版）.drawio)、[trap_entry 图](scheduling-loop/任务切换模型-trap_entry（0003新版）.drawio)、[kschedule 图](scheduling-loop/任务切换模型-kschedule（0003新版）.drawio)、[trap_handler 图](scheduling-loop/任务切换模型-trap_handler（0003新版）.drawio)、[run_shadow_task 图](scheduling-loop/任务切换模型-run_shadow_task（0003新版）.drawio)
 
 ## 规则与不变量
 
@@ -167,12 +165,12 @@ K 的 `TaskState` 同时表示 trap 处理状态和 K 的生命周期：
 
 ## 接口影响
 
-| 旧 | 新 | 理由 |
-|---|---|---|
-| OS trap 入口只能取得 `CURRENT_TASK`（用户任务 U） | 新增只读 API `current_shadow_task() -> *mut ()`，返回当前 CPU 的 K | OS 需要把 trap 上下文保存到 K，而不是 U 的 TCB；K 不放入 VVAR |
-| `Task::restore_context()` 通用恢复 | 拆分为 `restore_thread_context()` 和 `restore_trap_context()` | K 和内核任务被 trap 均用 trap 接口执行 `sret`；线程上下文用线程接口；避免 OS 按 TCB 猜类型（Q-064） |
-| 无上下文类型查询 | 新增 `Task::context_type() -> ContextType`，取值为 `Thread`/`Coroutine`/`Trap` | `run_task` 选择恢复接口；K 固定为 `Trap`，使用 `restore_trap_context()` |
-| `Context::into_user_context(task)` | 删除 | 功能由 `Task::restore_trap_context()` 替代 |
+| 旧                                                  | 新                                                                                     | 理由                                                                                                  |
+| --------------------------------------------------- | -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| OS trap 入口只能取得 `CURRENT_TASK`（用户任务 U） | 新增只读 API `current_shadow_task() -> *mut ()`，返回当前 CPU 的 K                   | OS 需要把 trap 上下文保存到 K，而不是 U 的 TCB；K 不放入 VVAR                                         |
+| `Task::restore_context()` 通用恢复                | 拆分为 `restore_thread_context()` 和 `restore_trap_context()`                      | K 和内核任务被 trap 均用 trap 接口执行 `sret`；线程上下文用线程接口；避免 OS 按 TCB 猜类型（Q-064） |
+| 无上下文类型查询                                    | 新增 `Task::context_type() -> ContextType`，取值为 `Thread`/`Coroutine`/`Trap` | `run_task` 选择恢复接口；K 固定为 `Trap`，使用 `restore_trap_context()`                         |
+| `Context::into_user_context(task)`                | 删除                                                                                   | 功能由 `Task::restore_trap_context()` 替代                                                          |
 
 ## 未决 Q
 

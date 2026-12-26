@@ -1,3 +1,4 @@
+// C8-05 审核：旧 frame-pointer 跳板保留供对照，不编译；新切栈入口见 arch。
 use crate::{
     get_sp,
     main_loop::{run_coroutine, run_thread, thread_entry_phase2},
