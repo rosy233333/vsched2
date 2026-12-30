@@ -48,10 +48,20 @@ pub(crate) fn wakeup_task(task: &TaskVirtImpl) {
     if crate::current::IDLE_TASKS.contains(task as *const _ as *const ()) {
         return;
     }
+    // RF-05：K 只经 trap 周期的唯一完成权发布，不允许普通 Waker 绕过结果/取消协议。
+    if crate::current::SHADOW_TASKS.contains(task as *const _ as *const ())
+        || crate::current::SHADOW_POOL.contains(task as *const _ as *const ()) {
+        return;
+    }
     // C2-08 审核：Blocked 才领取一次入队权；Running 只留下 Yield，Ready/Exited 不重复发布。
     // 依据：通信一对一流程和 Q-076；状态锁一直持到就绪队列发布完成。
     let guard = crate::task_state::TaskStateGuard::new(task);
     if guard.notify() {
+        // RF-05：专属角色已在取状态锁之前检查；锁内直接发布本域队列，
+        // 不能重进公开 push_task 再取 K 登记锁，与完成方的登记锁→状态锁形成逆序。
+        #[cfg(feature = "vdso_only")]
+        assert!(crate::current::publish_ready_owned(unsafe { &*(task as *const TaskVirtImpl) }));
+        #[cfg(not(feature = "vdso_only"))]
         assert!(push_task(task as *const _ as *const ()));
     }
 }

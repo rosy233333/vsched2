@@ -35,7 +35,8 @@ vvar_data! {
     CURRENT_TASK: [AtomicPtr<()>; CPU_NUM],
     /// 指示每个核心是否将要或正在休眠，实现为perCPU的共享数据。
     ///
-    /// C9-06 审核：idle 最后复查前登记；有工作、等待返回或 trap 后清除。
+    /// C9-06/10 审核：idle 最后复查前登记；有工作则撤销，trap_entry 开头清除；
+    /// 等待后的清零仅兜底没有进入 trap 的返回，不能承担 handler/下一任务前的清零。
     /// 不用于决定 trap 归属（由 CURRENT_TASK 判定），不发送主动 IPI；依赖有效周期时钟。
     IS_SLEEPING: [AtomicBool; CPU_NUM],
     /// 当前位于用户态或内核态，实现为perCPU的共享数据。
@@ -73,6 +74,8 @@ vvar_data! {
     /// 3. C8-01 审核：用户态不预写本字段；内核完成实际页表切换后更新。
     /// pid=0 且 OS 没有独立内核页表时保留当前实际地址空间身份。
     CURRENT_VSPACE: [AtomicUsize; CPU_NUM],
+    /// RF-03：实例号只用标量跨域公布；重建时递增，不复用旧通知周期。
+    RUNTIME_EPOCH: crate::notification::RuntimeEpochs,
     /// 全局进程表，实现为非perCPU的共享数据。
     ///
     /// 存储了进程的最高优先级（全局共享）和地址空间（仅内核态访问），且承担了分配进程号的功能。
@@ -140,6 +143,13 @@ pub(crate) static KERNEL_INIT: KernelInit<CPU_NUM> = KernelInit::new();
 #[cfg(any(feature = "vdso_only", test))]
 pub(crate) static SHADOW_TASKS: crate::shadow::ShadowTasks<CPU_NUM> =
     crate::shadow::ShadowTasks::new();
+// RF-04：新协议显式启用；旧 OS 不注册时不调用新增 vtable，继续旧绑定路径。
+#[cfg(any(feature = "vdso_only", test))]
+pub(crate) static SHADOW_POOL: crate::shadow::pool::ShadowPool<CPU_NUM> =
+    crate::shadow::pool::ShadowPool::new();
+pub(crate) static USE_SHADOW_POOL: AtomicBool = AtomicBool::new(false);
+pub(crate) static CAPTURED_USER: [SpinMutex<Option<crate::UserContinuation>>; CPU_NUM] =
+    [const { SpinMutex::new(None) }; CPU_NUM];
 
 // C9-01/05 审核：替代旧 VVAR 等待上下文；指针只在内核映射登记，idle 从不进入普通队列。
 #[cfg(any(feature = "vdso_only", test))]
@@ -184,6 +194,23 @@ pub(crate) fn set_current_task(task: &'static TaskVirtImpl) {
 /// 使用映射到用户态的vDSO时，该变量为用户态调度器；
 /// 使用映射到内核态的vDSO时，该变量为内核态调度器。
 pub(crate) static USER_SCHEDULER: LazyInit<Scheduler> = LazyInit::new();
+// RF-05：内部调用者已持唯一就绪发布权，并在取状态锁前排除专属角色；
+// 锁内不再进入公开 API 查询 K 登记，避免状态锁→登记锁与完成方逆序。
+#[cfg(feature = "vdso_only")]
+pub(crate) fn publish_ready_owned(task: &'static TaskVirtImpl) -> bool {
+    use crate::Task;
+    let cpu = SMPVirtImpl::cpu_id();
+    let kernel = get_vvar_data!(IN_KERNEL)[cpu].load(Ordering::Acquire);
+    if task.is_kernel() != kernel
+        || (!kernel && task.pid() != get_vvar_data!(CURRENT_VSPACE)[cpu].load(Ordering::Acquire))
+    {
+        return false;
+    }
+    USER_SCHEDULER.get().unwrap().push_task(task).is_ok()
+}
+// RF-03：不进入 VVAR，内核不通过它解析用户任务。
+pub(crate) static NOTIFICATIONS: crate::notification::NotificationRegistry =
+    crate::notification::NotificationRegistry::new();
 
 // C3-03 审核：不进 VVAR，也不挂到用户 Scheduler；每 CPU 独立队列及锁，生命周期到 CPU 停止。
 // 依据 trap 设计 Q-071；只有内核映射的 trap 路径访问，handler 由 C7 登记。

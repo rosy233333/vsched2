@@ -1,39 +1,74 @@
-# 代码验证入口
+# 最终完整测试集
 
-代码测试、构建校验和文档检查的实际脚本统一放在这里。根 scripts 下两个 check-*.py 仅兼容旧命令，export-drawio.py 是生成工具，不是测试脚本。
-
-| 文件 | 用途 |
-|---|---|
-| run-checks.py | C1～C10 共用入口；默认仅主机测试和 RISC-V 四核编译；--full 增加旧矩阵/审计，--vdso 增加完整生成验证；C8～C10 的 --kernel-smoke 复用最小 QEMU 内核 |
-| c1-irq-tests.rs | C1 IRQ mock；由 src/irq.rs 的 cfg(test) 加载 |
-| c2-task-tests.rs | C2 接口/状态锁/通知竞态测试；由 src/lib.rs 的 cfg(test) 加载 |
-| c3-queue-tests.rs | 复用 C2 mock，检查就绪队列优先级/FIFO/容量/并发领取与 trap 队列隔离 |
-| c4-stack-tests.rs | 复用库内测试入口和 vtable 机制，检查两核/两域独立锁与栈槽、预保存栈交接、池满释放与复用；不切换真实 sp |
-| c5-receive-tests.rs | 接收队列 FIFO/容量/序号复用、不透明任务投递、单消费者交接、多生产者及摘要竞争；C2 mock 中另有提前/延后唤醒交接走查 |
-| c5-shared-tests.rs | 共享等待/消息计数、提前通知与并发登记、满接收队列重试、在途禁止回收、共享锁忙时不等待；由 shared_queue 的 cfg(test) 加载 |
-| c6-shadow-tests.rs | 复用 C2 mock，检查 K 私有登记/去重、用户身份不透明交接、trap 状态与条目、跨线程完成/一次恢复及待回收栈槽；不执行真实 trap/sret |
-| c7-trap-tests.rs | 复用 C2 mock，检查固定 handler 登记/队列绑定、提前和并发唤醒、pid 规则、0/1/-1 消费责任、K 不入队和普通完成一次入队 |
-| c8-loop-tests.rs | 复用 C2 mock，直接调用 main_loop 的交接/搬运/K 范围函数及进程摘要选择：让权/退出、接收数据/提前唤醒、共享计数分流；C4 测试补入口标量交接和延迟回收 |
-| c9-idle-tests.rs | 复用同一 mock，检查 per-CPU 唯一登记/非法对象、idle 让权留槽/中断不入队、K 范围和睡眠前最终复查 |
-| c10-lifecycle-tests.rs | 复用 C2 mock，6 项检查隐藏预留/发布/注销/复用、并发分配、主次核顺序、重复构造及活跃引用残留；不模拟 OS 强制取消 |
-| c8-kernel-smoke/ | 独立静态链接测试内核，执行实际 S 态、调度循环、RV64 线程保存/恢复和栈上数据检查；不修改 OS 仓，不验证用户映射、动态 vDSO 加载或真实多核 |
-| check-c2-state-access.py | C2 原始状态访问与旧接口回归审计；不是 Rust 语义证明 |
-| c1-vdso-check/ | 独立 vDSO 生成器，供各阶段共用；与主仓 helper 一起固定到原上游 rosy233333 的 dca791d（已合并 PR #16） |
-| check-c2-vdso.py | 复核 Task 注册顺序与动态 ELF/wrapper 偏移；--c5 检查两个 unsafe 接口；--c6 检查 K API 和内部恢复符号；--c7 检查固定 handler/完成 API 及三项 TrapInfo vtable |
-| check-doc-links.py、check-drawio-png.py | 文档链接与 staged 图同步校验 |
-
-运行：
+在仓库根目录运行：
 
 ```bash
-python3 scripts/code-check/run-checks.py c10
+python3 scripts/code-check/run-checks.py
 ```
 
-默认复用原有测试和编译目录。主机测试覆盖状态交接、提前/重复唤醒、接口参数、队列、栈池、K 槽、handler、C8 循环核心、C9 idle 和 C10 生命周期；RISC-V 编译检查共享代码及导出函数。不默认运行 vDSO 链接、QEMU 或全仓文档扫描。c2～c10 均运行当前所有库内测试，名称不表示回退到历史代码。完整用户/trap 仍须 OS 按新入口和独立现场契约联调。
+这是唯一的完整代码验证入口，不再保留 c1～c10 阶段参数或 --full/--vdso/--kernel-smoke 等组合。失败立即停止并返回非零；缺少工具也算失败，不跳过后宣布通过。阶段编号只在原审核注释和历史记录中保留。
 
-需要扩大检查范围时再加 `--full`（静态审计、单核 RISC-V、x86 接口）或 `--vdso`（链接和生成 wrapper）；两者可组合。c5～c8 的 `--vdso` 还编译生成 API；C8 额外核对 Context 两项/Stack 四项及用户调度入口。新增 `--kernel-smoke` 可与上述组合：分别按 CPU_NUM=1/4 编译，QEMU 均只启动一个 hart，检查 PASS 文本；前者覆盖借栈、后者覆盖多核配置的先离栈分支，不宣称多 hart 并发正确。
+## 一次运行包含什么
 
-C9 同样复用 --vdso 检查新 idle 导出和生成 API。`c9 --kernel-smoke` 给 c8-kernel-smoke 启用 c9-idle 功能：首次 Thread、最终复查撤销睡眠、idle 主动让权/恢复、两次真实定时 trap/handler/sret 及工作选择。默认不启用该功能，原 C8 路径仍可回归；不另建测试 OS 仓。
+| 顺序 | 检查 | 范围 |
+|---|---|---|
+| 1 | 状态访问静态审计 | 原始 state/action/锁操作及旧接口残留；只是文本回归检查，不是锁序证明 |
+| 2 | 主机测试 | CPU_NUM=1、4 各跑全部 97 项；两次用例清单必须一致、无忽略或过滤 |
+| 3 | 目标编译 | RV64 vdso_only 的 CPU_NUM=1/4；x86_64-unknown-none 普通接口与 vdso_only |
+| 4 | vDSO 生成 | RV64 CPU_NUM=4 构建真实 so、wrapper 和调用侧 API |
+| 5 | ABI 与调用侧 | Task 21 槽、其余 vtable、所有现行导出/偏移、unsafe 签名、入口窗口；再编译生成 API |
+| 6 | QEMU 内核 | 下表六类场景各跑 CPU_NUM=1/4；每次只启动一个 hart |
 
-C10 的 --vdso 继续检查五个生命周期 API 的原签名及偏移；`c10 --kernel-smoke` 启用 c10-lifecycle，先以测试 UserData 别名执行 process_init → user_init 两次 → process_drop，核对无用户栈提前分配、当前任务不变、VSpace 登记引用只释放一次，再继续 C9 idle 场景。该别名不是实际用户页表，副核启动顺序只由主机辅助结构测试覆盖。
+| QEMU 场景 | 验证内容 |
+|---|---|
+| cooperative | Coroutine → Thread 让权 → 另一任务 → Thread 恢复 → Coroutine 返回/退出，检查栈上数据 |
+| idle-thread | Thread 初始 idle、睡眠前最终复查、让权恢复、真实 timer/handler/sret、sleeping 提前清零 |
+| idle-coroutine | 同一路径使用初始 Coroutine，检查仅 poll 一次，之后恢复原 Thread/Trap 调用栈 |
+| lifecycle-thread | 先验证生命周期 API、无用户栈提前分配、单次 VSpace 引用释放和 RV64 受控入口，再走 Thread idle |
+| lifecycle-coroutine | 上述初始化之后走 Coroutine idle，保留初始化前后两组测试，不假定前者可被后者替代 |
+| retired-stack | timer → handler → sret → poll 返回四分支，再恢复另一 Thread，检查无遗漏退休栈；不在测试侧代做 reap |
 
-默认输出到 /tmp/vsched2-code-check；需要已安装工具链和缓存依赖。--vdso 的 PATH 需包含 riscv64-linux-musl-ld。默认测试只证明列出的库内行为；可选内核冒烟额外验证一条真实内核切换路径，仍不代替 OS 适配、用户/内核双映射和多核并发验收。c1 子命令在当前代码上筛选 IRQ 测试，不回退到历史 C1 代码。文档检查脚本仍可单独运行。
+共 12 次 QEMU 启动，每次 20 秒超时；退出码、场景 PASS 和专项标记都必须正确，出现 FAIL 即失败。CPU_NUM=4 只是编译配置，不等于四个 hart 同时运行。
+
+## 测试怎样工作
+
+主机用例调用生产数据结构和状态机，以 mock 实现 Task/IRQ/Stack 等 OS 接口；部分竞争使用 std::thread、原子变量和屏障。mock 上下文恢复通常只检查调用，不模拟 CPU 寄存器。x86_64 受控入口与 poll 返回汇编例外，会真实执行。
+
+QEMU 运行静态链接 vsched2 的独立最小 RV64 内核，提供真实 S 态切栈、timer trap 和 sret。生命周期的 UserData 使用测试别名，不创建真实用户页表。vDSO 检查另行链接真实 so，但不在这个测试内核中动态加载它。
+
+因此，本测试集覆盖已有库内用例和最小硬件路径，不能替代 StarryOS 的用户映射、动态加载、新池化 K 的完整用户恢复、真实 SMP、进程退出/exec 和设备取消验收。
+
+## 文件组织
+
+```text
+scripts/code-check/
+├── run-checks.py             唯一完整入口
+├── check-state-access.py     状态访问审计
+├── check-vdso.py             最终全部导出和 vtable 检查
+├── host/                    97 项主机用例，按功能划分
+├── vdso-check/              共用真实 vDSO 构建器
+├── kernel-smoke/            六类场景共用的最小内核
+├── user-entry-smoke.rs       仅 code-check feature 下的真实入口自检
+├── check-doc-links.py        文档链接检查，独立于代码运行验证
+└── check-drawio-png.py       提交时绘图同步检查
+```
+
+host 内 irq/task/ready_queue/stack/receive_queue/shared_queue/shadow/trap/scheduling_loop/idle/process 对应原 C1～C10 用例；wait/runtime_task/user_scheduler 对应等待、稳定通知、池化 K、清理和用户区间补修。它们都是最终测试集的组成部分，不是十套独立阶段测试。
+
+Task/TrapInfo mock 仍集中在 host/task.rs，相关用例复用同一组 vtable，避免重复初始化导致测试相互覆盖；生产代码只调整 cfg(test) 路径，不改调度行为。旧测试文件是移动归类，并非删除原回归断言。
+
+## 环境与产物
+
+需要 Python 3、nightly-2025-12-12 工具链、已安装的 x86_64/RV64 目标与离线依赖、readelf、riscv64-linux-musl-ld、qemu-system-riscv64。测试包不升级或更换依赖，不修改任何 OS 仓。
+
+默认复用 /tmp/vsched2-code-check 下的 Cargo 缓存。每个检查的输出保存在 logs/，summary.json 记录本轮命令、结果、日志位置及主机测试数；每轮启动先标记 running，不能把上轮 passed 当作本轮结果。需要隔离输出时：
+
+```bash
+python3 scripts/code-check/run-checks.py --output-root /tmp/vsched2-final-check
+```
+
+旧阶段文档中的命令和日志仅为当时的验证证据，已被本入口取代。文档链接/PNG 检查仍独立保留，scripts 下原兼容入口不属于调度阶段测试，不因这次整理删除。
+
+## 整理验证
+
+整理前已实跑全部旧主机用例和六类 QEMU 组合；整理后核对原 97 个测试函数完整保留，并通过最终入口重跑全部检查。结果及迁移范围见[实现问题补修记录](../../doc/plans/0003-scheduler-refactor/runtime-followups.md)。

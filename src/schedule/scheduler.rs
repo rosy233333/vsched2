@@ -74,6 +74,34 @@ impl Scheduler {
         (task, priority)
     }
 
+    // RF-04：登记表到就绪队列的发布；调用方保证唯一发布权，固定容量失败仍按 Q-087 panic。
+    pub(crate) fn push_shadow(&self, task: &'static TaskVirtImpl, priority: isize) {
+        let mut queue = self.ready_queue.lock();
+        queue.push_with_priority(task, priority).expect("kernel ready queue is full");
+        self.publish_priority(queue.hightest_priority());
+    }
+    pub(crate) fn pop_eligible(&self, eligible: impl FnMut(*const ()) -> bool)
+        -> (Option<&'static TaskVirtImpl>, isize) {
+        let mut queue = self.ready_queue.lock();
+        let task = queue.pop_eligible(eligible);
+        let priority = queue.hightest_priority();
+        self.publish_priority(priority);
+        (task, priority)
+    }
+    pub(crate) fn has_eligible(&self, eligible: impl FnMut(*const ()) -> bool) -> bool {
+        self.ready_queue.lock().has_eligible(eligible)
+    }
+    // RF-07：删除和摘要发布同锁；调用方先取得 Task 状态锁，与普通发布保持相同锁序。
+    pub(crate) fn remove_task(&self, task: *const ()) -> bool {
+        let mut queue = self.ready_queue.lock();
+        let removed = queue.remove_task(task);
+        self.publish_priority(queue.hightest_priority());
+        removed
+    }
+    pub(crate) fn eligible_priority(&self, eligible: impl FnMut(*const ()) -> bool) -> isize {
+        self.ready_queue.lock().eligible_priority(eligible)
+    }
+
     fn publish_priority(&self, priority: isize) {
         // C3-02 审核：暂兼容原每 CPU 摘要布局；C8 再合并并计入接收队列。
         // 主机测试不映射 VVAR，只检查实际队列及返回摘要，不模拟进程选择。

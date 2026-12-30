@@ -1,105 +1,156 @@
 #!/usr/bin/env python3
-"""C5-07 审核：复用 C1～C4 验证入口，默认仍只跑主机测试和一次 RISC-V 编译。"""
+"""RF-10：运行最终完整测试集；不再按 C1～C10 选择历史子集。"""
 import argparse
+import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-TOOLCHAIN = "nightly-2025-12-12"
+CHECKS = ROOT / "scripts/code-check"
+CARGO = ["cargo", "+nightly-2025-12-12"]
+CPUS = (1, 4)
 
-
-def run(args, *, env=None):
-    print("+ " + " ".join(map(str, args)), flush=True)
-    subprocess.run(list(map(str, args)), cwd=ROOT, env=env, check=True)
+# RF-10：普通 idle 与生命周期初始化后的 idle 分开保留，避免初始化改变掩盖旧回归。
+# 每项均编译两种 CPU 配置，但 QEMU 始终只有一个活动 hart。
+KERNEL_CASES = (
+    ("cooperative", (), ("COOPERATIVE SMOKE PASS",)),
+    ("idle-thread", ("idle",), ("IDLE SMOKE PASS",)),
+    ("idle-coroutine", ("idle-coroutine",),
+     ("IDLE SMOKE PASS", "idle Coroutine first poll")),
+    ("lifecycle-thread", ("lifecycle",),
+     ("LIFECYCLE SMOKE PASS", "RF user scheduler entry assembly PASS")),
+    ("lifecycle-coroutine", ("lifecycle", "idle-coroutine"),
+     ("LIFECYCLE SMOKE PASS", "RF user scheduler entry assembly PASS", "idle Coroutine first poll")),
+    ("retired-stack", ("retired-stack",),
+     ("RETIRED STACK SMOKE PASS", *(f"retired branch {i} PASS" for i in range(4)))),
+)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    # C5-07 审核：增加接收队列测试，不另建构建工具或默认扩大验证矩阵。
-    # C6-09 审核：继续复用同一测试/构建入口，只增加阶段和导出检查项。
-    # C7-08 审核：复用一次主机测试/四核编译；只增加当前阶段及新导出检查。
-    # C8-12 审核：延续同一最小入口；完整生成物检查通过 --vdso 按需运行。
-    # C9-07 审核：继续复用同一入口；c9 的可选冒烟只给现有测试内核启用 idle 场景。
-    # C10-07 审核：生命周期收尾复用所有既有测试和生成物检查。
-    parser.add_argument("stage", choices=["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10"])
-    parser.add_argument("--full", action="store_true", help="also run static audit and extra targets")
-    parser.add_argument("--vdso", action="store_true", help="also link vDSO and generate wrapper")
-    parser.add_argument("--kernel-smoke", action="store_true", help="C8-C10: boot the minimal RISC-V kernel in QEMU")
-    parser.add_argument("--output-root", type=Path, default=Path("/tmp/vsched2-code-check"))
+    parser.add_argument("--output-root", type=Path, default=Path("/tmp/vsched2-code-check"),
+                        help="构建缓存、逐项日志和 summary.json 的目录")
     args = parser.parse_args()
     output = args.output_root.resolve()
-    cargo = ["cargo", "+" + TOOLCHAIN]
-    # C2-14 审核：旧矩阵和审计保留为可选项，不再增加每次验证的默认负担。
-    if args.stage != "c1" and args.full:
-        run([sys.executable, "scripts/code-check/check-c2-state-access.py"])
-    test = cargo + ["test", "--offline", "--locked", "--lib", "--target",
-                    "x86_64-unknown-linux-gnu", "--target-dir", output / "tests"]
-    if args.stage == "c1":
-        test.append("irq::tests::")
-    run(test)
-    for cpus in ([1, 4] if args.full else [4]):
-        env = dict(os.environ, CPU_NUM=str(cpus))
-        run(cargo + ["check", "--offline", "--locked", "--lib", "--target",
-                     "riscv64gc-unknown-none-elf", "--features", "vdso_only",
-                     "--target-dir", output / "riscv-check"], env=env)
-    if args.full:
-        run(cargo + ["check", "--offline", "--locked", "--lib", "--target",
-                     "x86_64-unknown-none", "--target-dir", output / "interface-check"])
-    if args.vdso:
-        # 构建器会打印子进程环境；只传必需变量，避免输出调用方的完整环境。
-        env = {key: os.environ[key] for key in ["HOME", "PATH"] if key in os.environ}
-        env["CPU_NUM"] = "4"
+    logs = output / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    report = {"status": "running", "host_tests": {}, "checks": [],
+              "scope": "主机双配置、编译、vDSO/生成 API、六类单 hart QEMU；不含真实用户/SMP"}
+    summary = output / "summary.json"
+
+    def save():
+        summary.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+
+    # RF-10：启动即覆盖旧汇总；中途失败或被中断不能留下上一轮的总 PASS。
+    save()
+    env = dict(os.environ)
+    env.pop("PYTHONOPTIMIZE", None)  # 子检查仍使用 assert，不允许环境变量静默关闭断言。
+
+    def run(name, command, *, child_env=None, timeout=None, required=()):
+        command = list(map(str, command))
+        log = logs / f"{name}.log"
+        item = {"name": name, "status": "running", "log": str(log), "command": command}
+        report["checks"].append(item)
+        save()
+        print(f"[运行] {name}，日志：{log}", flush=True)
+        try:
+            with log.open("w") as stream:
+                subprocess.run(command, cwd=ROOT, env=child_env if child_env is not None else env,
+                               stdout=stream, stderr=subprocess.STDOUT, timeout=timeout, check=True)
+            text = log.read_text(errors="replace")
+            if "KERNEL SMOKE FAIL" in text or any(marker not in text for marker in required):
+                raise RuntimeError(f"{name} 的成功标记不完整或出现内核失败")
+        except (OSError, subprocess.SubprocessError, RuntimeError) as error:
+            item["status"] = "failed"
+            item["error"] = str(error)
+            save()
+            raise
+        item["status"] = "passed"
+        save()
+        print(f"[通过] {name}", flush=True)
+        return text
+
+    try:
+        # 缺少工具直接失败，不用跳过后的结果宣称完整通过。
+        missing = [name for name in ("cargo", "readelf", "qemu-system-riscv64", "riscv64-linux-musl-ld")
+                   if shutil.which(name) is None]
+        if missing:
+            raise RuntimeError("缺少测试工具：" + "、".join(missing))
+
+        run("state-access", [sys.executable, CHECKS / "check-state-access.py"])
+        host_names = None
+        for cpus in CPUS:
+            cpu_env = dict(env, CPU_NUM=str(cpus))
+            text = run(f"host-cpu{cpus}", CARGO + [
+                "test", "--offline", "--locked", "--lib", "--target", "x86_64-unknown-linux-gnu",
+                "--target-dir", output / "tests",
+            ], child_env=cpu_env)
+            result = re.search(
+                r"test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out", text)
+            names = set(re.findall(r"^test (\S+)(?: - should panic)? \.\.\. ok$", text, re.M))
+            if result is None or int(result.group(1)) == 0 or len(names) != int(result.group(1)):
+                raise RuntimeError(f"host-cpu{cpus} 未完整运行全部主机测试")
+            if host_names is not None and names != host_names:
+                raise RuntimeError("两种 CPU 配置的主机用例清单不一致")
+            host_names = names
+            report["host_tests"][str(cpus)] = len(names)
+            save()
+            run(f"riscv-cpu{cpus}", CARGO + [
+                "check", "--offline", "--locked", "--lib", "--target", "riscv64gc-unknown-none-elf",
+                "--features", "vdso_only", "--target-dir", output / "riscv-check",
+            ], child_env=cpu_env)
+
+        for name, features in (("x86-interface", ()), ("x86-vdso", ("--features", "vdso_only"))):
+            run(name, CARGO + [
+                "check", "--offline", "--locked", "--lib", "--target", "x86_64-unknown-none",
+                *features, "--target-dir", output / "interface-check",
+            ], child_env=dict(env, CPU_NUM="4"))
+
+        # 构建器可能打印子进程环境，只传必需变量；不输出调用者的完整环境。
+        build_env = {key: env[key] for key in ("HOME", "PATH") if key in env}
+        build_env["CPU_NUM"] = "4"
         vdso = output / "vdso"
-        run(cargo + ["run", "--offline", "--locked", "--manifest-path",
-                     "scripts/code-check/c1-vdso-check/Cargo.toml", "--target-dir",
-                     output / "build-tool", "--", vdso], env=env)
-        if args.stage != "c1":
-            check = [sys.executable, "scripts/code-check/check-c2-vdso.py", vdso]
-            if args.stage in {"c5", "c6", "c7", "c8", "c9", "c10"}:
-                check.append("--c5")
-            if args.stage in {"c6", "c7", "c8", "c9", "c10"}:
-                check.append("--c6")
-            if args.stage in {"c7", "c8", "c9", "c10"}:
-                check.append("--c7")
-            if args.stage in {"c8", "c9", "c10"}:
-                check.append("--c8")
-            if args.stage in {"c9", "c10"}:
-                check.append("--c9")
-            if args.stage == "c10":
-                check.append("--c10")
-            run(check)
-        if args.stage in {"c5", "c6", "c7", "c8", "c9", "c10"}:
-            # VD-03 审核：仅在显式 --vdso 时编译生成 API，验证导出类型能被调用侧使用。
-            # 生成器复制了源码锁文件；首次解析允许补齐 API 专属依赖，不使用 --locked。
-            run(cargo + ["check", "--offline", "--manifest-path", vdso / "libvsched2/Cargo.toml",
-                         "--target", "riscv64gc-unknown-none-elf", "--target-dir",
-                         output / "generated-api"], env=env)
-    if args.kernel_smoke:
-        if args.stage not in {"c8", "c9", "c10"}:
-            parser.error("--kernel-smoke requires c8, c9 or c10")
-        # C8-12 审核：两种编译配置分别覆盖单核借栈/多核先离栈分支；QEMU 都只启动一个 hart。
-        # 这不是 SMP 实际并发验收。必须检查 PASS 文本，不能只依靠 virt 退出码。
-        for cpus in [1, 4]:
-            env = dict(os.environ, CPU_NUM=str(cpus))
-            build = cargo + ["build", "--offline", "--locked", "--manifest-path",
-                "scripts/code-check/c8-kernel-smoke/Cargo.toml", "--target",
-                "riscv64gc-unknown-none-elf", "--target-dir", output / "kernel-smoke"]
-            if args.stage == "c9":
-                build += ["--features", "c9-idle"]
-            if args.stage == "c10":
-                build += ["--features", "c10-lifecycle"]
-            run(build, env=env)
-            kernel = output / "kernel-smoke/riscv64gc-unknown-none-elf/debug/c8-kernel-smoke"
-            command = ["qemu-system-riscv64", "-machine", "virt", "-m", "128M", "-smp", "1",
-                "-nographic", "-bios", "default", "-kernel", str(kernel)]
-            result = subprocess.run(command, capture_output=True, timeout=20, check=True)
-            log = (result.stdout + result.stderr).decode(errors="replace")
-            (output / f"{args.stage}-kernel-smoke-cpu{cpus}.log").write_text(log)
-            stage = args.stage.upper()
-            assert f"{stage} KERNEL SMOKE PASS" in log and "KERNEL SMOKE FAIL" not in log, log
-            print(f"{stage} QEMU kernel smoke PASS (CPU_NUM={cpus}, one active hart)", flush=True)
+        run("vdso-build", CARGO + [
+            "run", "--offline", "--locked", "--manifest-path", CHECKS / "vdso-check/Cargo.toml",
+            "--target-dir", output / "build-tool", "--", vdso,
+        ], child_env=build_env)
+        run("vdso-abi", [sys.executable, CHECKS / "check-vdso.py", vdso])
+        # 生成包首次补齐 API 专属依赖，沿用旧方案离线解析；不修改源码依赖。
+        run("generated-api", CARGO + [
+            "check", "--offline", "--manifest-path", vdso / "libvsched2/Cargo.toml",
+            "--target", "riscv64gc-unknown-none-elf", "--target-dir", output / "generated-api",
+        ], child_env=build_env)
+
+        for name, features, markers in KERNEL_CASES:
+            for cpus in CPUS:
+                cpu_env = dict(env, CPU_NUM=str(cpus))
+                command = CARGO + [
+                    "build", "--offline", "--locked", "--manifest-path", CHECKS / "kernel-smoke/Cargo.toml",
+                    "--target", "riscv64gc-unknown-none-elf", "--target-dir", output / "kernel-smoke",
+                ]
+                if features:
+                    command += ["--features", ",".join(features)]
+                run(f"{name}-build-cpu{cpus}", command, child_env=cpu_env)
+                kernel = output / "kernel-smoke/riscv64gc-unknown-none-elf/debug/kernel-smoke"
+                run(f"{name}-qemu-cpu{cpus}", [
+                    "qemu-system-riscv64", "-machine", "virt", "-m", "128M", "-smp", "1",
+                    "-nographic", "-bios", "default", "-kernel", kernel,
+                ], child_env=cpu_env, timeout=20, required=markers)
+    except (OSError, subprocess.SubprocessError, RuntimeError) as error:
+        report["status"] = "failed"
+        report["error"] = str(error)
+        save()
+        print(f"[失败] {error}；检查日志和 {summary}", file=sys.stderr)
+        return 1
+
+    report["status"] = "passed"
+    save()
+    print(f"完整测试通过：主机 {report['host_tests']}；QEMU 六类 × 两配置，共 12 次单 hart 启动。")
+    print(f"汇总：{summary}")
     return 0
 
 

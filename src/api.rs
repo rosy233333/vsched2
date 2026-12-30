@@ -5,16 +5,16 @@
 use crate::{
     block_and_wake::{block_queue, waker::waker_from_task},
     current::{
-        get_current_task, get_user_data, BLOCK_QUEUES, KERNEL_SCHEDULER, KERNEL_STACKS,
-        STACK_HANDLER, USER_SCHEDULER,
+        get_current_task, get_kernel_scheduler, get_user_data, BLOCK_QUEUES, KERNEL_SCHEDULER,
+        KERNEL_STACKS, STACK_HANDLER, USER_SCHEDULER,
     },
     irq::IrqGuard,
     schedule::{receive_queue::ReceiveEntry, scheduler::Scheduler},
     set_pre_stack,
     stack::StackHandler,
     task_state::TaskStateGuard,
-    Irq, IrqVirtImpl, SMPVirtImpl, SchedAction, StackVirtImpl, Task, TaskVirtImpl, VSpace,
-    VSpaceVirtImpl, SMP,
+    Irq, IrqVirtImpl, SMPVirtImpl, SchedAction, ShadowRuntime, StackVirtImpl, Task, TaskVirtImpl,
+    UserData, VSpace, VSpaceVirtImpl, SMP,
 };
 #[cfg(feature = "vdso_only")]
 use core::sync::atomic::Ordering;
@@ -213,6 +213,12 @@ pub extern "C" fn process_init(vspace: *mut ()) -> usize {
     let pid = processes
         .register_process()
         .expect("Failed to register process");
+    // RF-03：pid 可重用，运行时实例号不能重用；只公布标量，不读用户堆。
+    get_vvar_data!(RUNTIME_EPOCH)[pid]
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
+            epoch.checked_add(1)
+        })
+        .expect("runtime epoch exhausted");
     // C5-03 审核：VVAR Default 已构造队列；pid 重用时沿用已排空的序号，不覆盖在途通知。
     assert!(
         get_vvar_data!(RECEIVE_QUEUES)
@@ -275,6 +281,11 @@ pub extern "C" fn process_drop(pid: usize) {
         !crate::current::SHADOW_TASKS.has_active_process(pid),
         "process still owns a trap continuation"
     );
+    // RF-05：脱离原核槽位的 K 同样保活旧域；不能只扫描旧 per-CPU 槽。
+    assert!(
+        !crate::current::SHADOW_POOL.has_active_process(pid),
+        "process owns a managed continuation"
+    );
     assert!(
         get_vvar_data!(RECEIVE_QUEUES)
             .get(pid)
@@ -301,6 +312,12 @@ pub extern "C" fn process_drop(pid: usize) {
         assert!(
             blocked.is_quiescent(),
             "blocked tasks remain or user queue busy"
+        );
+        // RF-03：正常关闭必须先在所属域注销登记；这里只检查内联结构，不调用用户 Task。
+        let notifications = unsafe { get_user_data(&crate::current::NOTIFICATIONS, Some(vspace)) };
+        assert!(
+            notifications.is_empty(),
+            "notification registrations remain or busy"
         );
         let pools = unsafe { get_user_data(&STACK_HANDLER, Some(vspace)) };
         for slot in pools {
@@ -493,12 +510,13 @@ pub extern "C" fn push_task(task: *const ()) -> bool {
     // C9-04 审核：公开发布也不能把专属 K/idle 放入普通队列，不能只靠调用方注释。
     if in_kernel
         && (crate::current::IDLE_TASKS.contains(task.to_ptr())
-            || crate::current::SHADOW_TASKS.contains(task.to_ptr()))
+            || crate::current::SHADOW_TASKS.contains(task.to_ptr())
+            || crate::current::SHADOW_POOL.contains(task.to_ptr()))
     {
         return false;
     }
     // C5-05 审核：任务可使用不同 vspace，但内核 Task 一律属于同一个内核 Scheduler。
-    return USER_SCHEDULER.get().unwrap().push_task(task).is_ok();
+    return crate::current::publish_ready_owned(task);
     /* C5-05 审核：旧跨域路由供后续审核对照，已停用；不能经 ProcessInfo.scheduler
        的内核别名直接向目标用户队列入队。C8 重写旧循环时再核对是否可删除。
     let scheduler = if in_kernel {
@@ -599,12 +617,104 @@ pub extern "C" fn wake_task_into_process(
     match get_vvar_data!(RECEIVE_QUEUES).send(
         get_vvar_data!(PROCESS_INFO_TABLE),
         pid,
-        ReceiveEntry { task, data },
+        ReceiveEntry::direct(task, data),
         priority,
     ) {
         Ok(()) => 0,
         Err((error, _entry)) => error as isize,
     }
+}
+
+/// RF-03：在目标用户域登记当前任务，取得可跨域传递的稳定通知标识。
+/// 返回 serial；0=登记满/暂忙。epoch 用 notification_epoch 查询，并在外界登记前固定。
+/// 注销成功之前任务必须有效；跨域仅发送 token，不调用本域 Waker。
+#[cfg(feature = "vdso_only")]
+#[unsafe(no_mangle)]
+pub extern "C" fn register_current_notification() -> usize {
+    let _irq = IrqGuard::new();
+    let cpu = SMPVirtImpl::cpu_id();
+    if get_vvar_data!(IN_KERNEL)[cpu].load(Ordering::Acquire) {
+        return 0;
+    }
+    let pid = get_vvar_data!(CURRENT_VSPACE)[cpu].load(Ordering::Acquire);
+    if pid == 0 || pid >= crate::PROCESS_NUM {
+        return 0;
+    }
+    let epoch = get_vvar_data!(RUNTIME_EPOCH)[pid].load(Ordering::Acquire);
+    let registry = &crate::current::NOTIFICATIONS;
+    if !registry.bound_to(epoch) && !registry.bind(epoch) && !registry.bound_to(epoch) {
+        return 0;
+    }
+    let task = get_current_task();
+    // RF-03：在 token 暴露之前准备 JustBlock，之后的早到通知以 Yield 保留。
+    // RF-03：此刻 token 尚未暴露，任务还在执行；先登记再准备等待，避免
+    // 状态锁→登记锁与接收侧登记锁→状态锁逆序。登记失败不修改 action。
+    let Ok(token) = registry.register(pid, task.to_ptr()) else {
+        return 0;
+    };
+    TaskStateGuard::new(task).prepare_wait();
+    token.serial
+}
+
+/// 当前用户运行时实例号；0 表示调用域不合法。登记期间实例号不变。
+#[cfg(feature = "vdso_only")]
+#[unsafe(no_mangle)]
+pub extern "C" fn notification_epoch() -> usize {
+    let _irq = IrqGuard::new();
+    let cpu = SMPVirtImpl::cpu_id();
+    if get_vvar_data!(IN_KERNEL)[cpu].load(Ordering::Acquire) {
+        return 0;
+    }
+    let pid = get_vvar_data!(CURRENT_VSPACE)[cpu].load(Ordering::Acquire);
+    if pid == 0 || pid >= crate::PROCESS_NUM {
+        return 0;
+    }
+    get_vvar_data!(RUNTIME_EPOCH)[pid].load(Ordering::Acquire)
+}
+
+/// 关闭本域通知登记；0=已关闭/不存在，-8=正在搬运，须保留任务并重试，-2=异域/旧实例。
+/// 关闭后旧通知仍可被消费，但不会再访问任务；业务结果仍由操作所有者结清。
+#[cfg(feature = "vdso_only")]
+#[unsafe(no_mangle)]
+pub extern "C" fn close_notification(pid: usize, epoch: usize, serial: usize) -> isize {
+    let _irq = IrqGuard::new();
+    let cpu = SMPVirtImpl::cpu_id();
+    if get_vvar_data!(IN_KERNEL)[cpu].load(Ordering::Acquire)
+        || pid != get_vvar_data!(CURRENT_VSPACE)[cpu].load(Ordering::Acquire)
+    {
+        return -2;
+    }
+    match crate::current::NOTIFICATIONS.close(crate::NotifyToken { pid, epoch, serial }) {
+        Ok(_) => 0,
+        Err(crate::notification::NotifyError::Busy) => -8,
+        Err(_) => -2,
+    }
+}
+
+/// 跨域发送稳定通知；错误码沿用旧投递接口，-2 也表示实例已过期。
+/// RF-03：不取目标私有锁、不解引用 Task；目标域在消费时再验证并取得使用权。
+#[cfg(feature = "vdso_only")]
+#[unsafe(no_mangle)]
+pub extern "C" fn notify_registered(
+    pid: usize,
+    epoch: usize,
+    serial: usize,
+    data: u64,
+    priority: isize,
+) -> isize {
+    let _irq = IrqGuard::new();
+    if pid == 0
+        || pid >= crate::PROCESS_NUM
+        || epoch == 0
+        || serial == 0
+        || get_vvar_data!(RUNTIME_EPOCH)[pid].load(Ordering::Acquire) != epoch
+    {
+        return -2;
+    }
+    let entry = ReceiveEntry::registered(crate::NotifyToken { pid, epoch, serial }, data);
+    get_vvar_data!(RECEIVE_QUEUES)
+        .send(get_vvar_data!(PROCESS_INFO_TABLE), pid, entry, priority)
+        .map_or_else(|(error, _)| error as isize, |()| 0)
 }
 
 /// 当前地址空间
@@ -627,6 +737,10 @@ pub extern "C" fn current_vspace() -> usize {
 #[cfg(feature = "vdso_only")]
 #[unsafe(no_mangle)]
 pub extern "C" fn register_shadow_task(cpu_id: usize, task: *mut ()) -> bool {
+    // RF-05：两种协议不能混合登记；新模式使用 ShadowRuntime 分配，不复用旧裸完成权。
+    if crate::current::USE_SHADOW_POOL.load(Ordering::Acquire) {
+        return false;
+    }
     // C6-01 审核：私有内核初始化标记拦住用户映射，不能先解引用 task 再判断所在域。
     if KERNEL_SCHEDULER.load(Ordering::Acquire).is_null() {
         return false;
@@ -652,7 +766,224 @@ pub extern "C" fn current_shadow_task() -> *mut () {
         return core::ptr::null_mut();
     }
     let _irq = IrqGuard::new();
+    if crate::current::USE_SHADOW_POOL.load(Ordering::Acquire) {
+        // RF-04：保持只读；只有下一次真实 trap_entry 才证明已离开上一轮恢复尾部。
+        return crate::current::SHADOW_POOL.current_task(SMPVirtImpl::cpu_id());
+    }
     crate::current::SHADOW_TASKS.get(SMPVirtImpl::cpu_id())
+}
+
+/// RF-06：OS 在首次用户运行前安装受控 CPU getter；全部代码页和标记页须已就绪。
+/// getter 是用户态 C ABI 叶函数，返回逻辑 CPU 号；完整范围不调用外部函数、不阻塞。
+/// 这里只安装数值，不在内核执行用户函数；重复配置、已经运行或无效范围返回 false。
+#[cfg(feature = "vdso_only")]
+#[unsafe(no_mangle)]
+pub extern "C" fn configure_user_scheduler(pid: usize, cpu_start: usize, cpu_end: usize) -> bool {
+    let _irq = IrqGuard::new();
+    require_kernel_ready();
+    if pid == 0 || pid >= crate::PROCESS_NUM || cpu_start == 0 || cpu_end <= cpu_start {
+        return false;
+    }
+    let table = get_vvar_data!(PROCESS_INFO_TABLE);
+    if !table.table[pid].valid.load(Ordering::Acquire)
+        || crate::schedule::process_info::ProcessInfoTable::cpu_uses(
+            pid,
+            get_vvar_data!(CURRENT_VSPACE),
+        )
+    {
+        return false;
+    }
+    let vspace = table.table[pid].vspace.load(Ordering::Acquire);
+    let state = unsafe { get_user_data(&crate::schedule::user::USER_STATE, Some(vspace)) };
+    state.configure(cpu_start, cpu_end)
+}
+
+/// RF-05：OS 注册 ShadowRuntime vtable 后、首次用户 trap 前，逐核启用池化 K。
+/// 必须在内核启动完成后调用，且所有旧 K 槽为空；函数不执行任务入口。
+/// 返回 false 表示旧协议已登记或 CPU 无效；实际分配失败沿用宿主失败策略。
+/// RF-06/09：库已维护区间和身份；OS 须先 configure_user_scheduler，并在 Task 注册中提供 tid。
+/// 原始 PC、可用页和 CPU getter 是宿主契约，不会为未知/未适配用户程序自动授权迁移。
+#[cfg(feature = "vdso_only")]
+#[unsafe(no_mangle)]
+pub extern "C" fn enable_managed_shadows(cpu_id: usize) -> bool {
+    let _irq = IrqGuard::new();
+    require_kernel_ready();
+    if cpu_id >= crate::CPU_NUM
+        || (0..crate::CPU_NUM).any(|i| !crate::current::SHADOW_TASKS.get(i).is_null())
+    {
+        return false;
+    }
+    if !crate::current::SHADOW_POOL.prepare_cpu(cpu_id, || crate::ShadowRuntimeVirtImpl::allocate())
+    {
+        return false;
+    }
+    crate::current::USE_SHADOW_POOL.store(true, Ordering::Release);
+    true
+}
+
+/// OS 入口完整保存原始现场后调用一次，再进入 raw_trap_entry。
+/// RF-06：只从 saved 使用原始 raw_pc；其余字段由库的实例/身份/区间快照替换。
+/// 必须在修改 syscall 返回 PC 前调用；目标运行时已配置，且 getter/标记及实际访问页可用。
+/// 内核不解引用用户 Task/Stack；区间内保持绑定，不读取可能更新一半的栈槽。
+#[cfg(feature = "vdso_only")]
+#[unsafe(no_mangle)]
+pub extern "C" fn capture_user_continuation(saved: crate::UserContinuation) -> bool {
+    // RF-05：导出签名只用标识符，内部另作可变绑定，兼容现有 wrapper 的参数解析。
+    let mut saved = saved;
+    let _irq = IrqGuard::new();
+    if KERNEL_SCHEDULER.load(Ordering::Acquire).is_null()
+        || !crate::current::USE_SHADOW_POOL.load(Ordering::Acquire)
+    {
+        return false;
+    }
+    let cpu = SMPVirtImpl::cpu_id();
+    if get_vvar_data!(IN_KERNEL)[cpu].load(Ordering::Acquire) {
+        return false;
+    }
+    // RF-06：pid/epoch/执行身份都来自本核共享记录；调用方只负责提供未改写的原始 PC。
+    saved.pid = get_vvar_data!(CURRENT_VSPACE)[cpu].load(Ordering::Acquire);
+    if saved.pid == 0 || saved.pid >= crate::PROCESS_NUM {
+        return false;
+    }
+    saved.epoch = get_vvar_data!(RUNTIME_EPOCH)[saved.pid].load(Ordering::Acquire);
+    saved.user = get_vvar_data!(CURRENT_TASK)[cpu].load(Ordering::Acquire) as usize;
+    if saved.epoch == 0 {
+        return false;
+    }
+    // RF-06/09：从本域已发布标量采样，不在内核调用用户 Task::tid 或其它 Task 方法。
+    let state = unsafe { get_user_data(&crate::schedule::user::USER_STATE, None) };
+    if !state.enabled() {
+        return false;
+    }
+    let mut entry = state.getter_window(saved.raw_pc);
+    for (begin, end) in crate::arch::entry_windows() {
+        let user_begin = crate::UserDataVirtImpl::get_user_addr(begin, end - begin, None) as usize;
+        if user_begin == 0 {
+            return false;
+        }
+        entry |= saved.raw_pc >= user_begin && saved.raw_pc - user_begin < end - begin;
+    }
+    saved = state.snapshot(cpu, saved.pid, saved.epoch, saved.user, saved.raw_pc, entry);
+    if saved.region_depth == 0 && saved.entry_window == 0 {
+        // RF-05：OS 无需猜测库内当前栈描述符。只在可靠判为区间外时读取固定布局，
+        // 暂忙拒绝捕获，不能等待被打断的持锁代码；不解引用用户栈对象或调用其方法。
+        let pools = unsafe { get_user_data(&STACK_HANDLER, None) };
+        let Some(pool) = pools[cpu].try_lock() else {
+            return false;
+        };
+        saved.stack = pool.current_object();
+    }
+    let mut slot = crate::current::CAPTURED_USER[cpu].lock();
+    if slot.is_some() {
+        return false;
+    }
+    *slot = Some(saved);
+    true
+}
+
+/// RF-06：OS/用户运行时的自定义 resched 入口在取得 CPU/栈槽之前显式调用。
+/// 非返回保存交给 raw_thread_entry，返回路径交给 resume_current_thread；不得跨业务等待嵌套持有。
+#[cfg(feature = "vdso_only")]
+#[unsafe(no_mangle)]
+pub extern "C" fn enter_user_scheduler() {
+    crate::schedule::user::enter();
+}
+
+/// RF-06：只结束正常返回的自定义短区间；与 enter_user_scheduler 严格配对。
+/// 线程恢复使用 resume_current_thread，非返回交接不能在仍依赖 CPU/栈槽时调用此入口。
+#[cfg(feature = "vdso_only")]
+#[unsafe(no_mangle)]
+pub extern "C" fn leave_user_scheduler() {
+    crate::schedule::user::leave_region();
+}
+
+/// RF-07：在所属用户域的独立清理执行流中，清理已停止的 Coroutine。
+/// 0=已完成（同一凭据重复调用仍为 0），-8=暂忙/已被调度领取，-2=异域/旧实例，-3=非安全清理点。
+/// # Safety
+/// record 必须指向本域仍存活的 TaskCleanup；其 new 的保活/注销前提持续成立。
+/// 调用侧先结清原始 Waker、在途 poll/服务写入、裸通知及失败凭据；不能从受害任务自身栈调用。
+#[cfg(feature = "vdso_only")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cleanup_user_task(record: *const crate::TaskCleanup) -> isize {
+    let _irq = IrqGuard::new();
+    unsafe { crate::shadow::cleanup::cleanup(record) }
+}
+
+/// 在 handler 收到 K 时取得当前 trap 编号，委派前复制给子服务；不能在下轮才用旧指针反查。
+#[cfg(feature = "vdso_only")]
+#[unsafe(no_mangle)]
+pub extern "C" fn shadow_trap_id(task: *const ()) -> usize {
+    let _irq = IrqGuard::new();
+    if KERNEL_SCHEDULER.load(Ordering::Acquire).is_null() {
+        return 0;
+    }
+    crate::current::SHADOW_POOL.trap_for(task).0
+}
+
+/// 查询本次 trap 的用户目标；tid=0 表示调度执行阶段/不存在。
+/// 返回身份快照，不提供对象引用或访问授权。
+#[cfg(feature = "vdso_only")]
+#[unsafe(no_mangle)]
+pub extern "C" fn shadow_target_task(trap_id: usize) -> crate::TaskId {
+    let _irq = IrqGuard::new();
+    if KERNEL_SCHEDULER.load(Ordering::Acquire).is_null() {
+        return crate::TaskId::default();
+    }
+    crate::current::SHADOW_POOL
+        .target(crate::TrapId(trap_id))
+        .map_or(crate::TaskId::default(), |s| s.target)
+}
+
+/// 按唯一 trap 编号完成；陈旧/重复返回 false，不接触已复用 K。
+/// write 必须是内核可信短回调，先写最终现场后返回；不得阻塞、重入调度 API 或保留指针。
+/// UserCleanup/Discard 需要 OS 已按 R-010 结清业务写入并满足安全处置前提。
+/// 发布前须已移交/结清 TrapInfo、handler 和子服务对 K 的旧引用；后续只准使用 TrapId，
+/// 不能保留旧 task 指针再查询新周期。回调在 K 登记锁内运行，不能再获取其它任务状态锁。
+/// # Safety
+/// 回调地址和 data 必须在本调用及目标地址空间中合法；本接口不验证任意函数地址。
+#[cfg(feature = "vdso_only")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn finish_shadow_trap(
+    trap_id: usize,
+    disposition: crate::ShadowDisposition,
+    write: unsafe extern "C" fn(*mut (), usize),
+    data: usize,
+) -> bool {
+    let _irq = IrqGuard::new();
+    if KERNEL_SCHEDULER.load(Ordering::Acquire).is_null() {
+        return false;
+    }
+    crate::current::SHADOW_POOL.complete(
+        crate::TrapId(trap_id),
+        disposition,
+        |task| unsafe { write(task, data) },
+        |task, priority| get_kernel_scheduler().push_shadow(task, priority),
+    )
+}
+
+/// 撤销尚未领取恢复权的现场，或将已经 Ready 的 K 改为受控清理；不会重复入队。
+/// false 表示旧周期/已经领取恢复权，此时不能再修改原现场。
+/// # Safety
+/// 与 finish_shadow_trap 相同；调用方须先停止本请求的服务写入并结清回调。
+/// 对 UserCleanup 还须准备独立用户清理栈，Discard 须保证旧执行流不会再运行。
+#[cfg(feature = "vdso_only")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dispose_shadow_trap(
+    trap_id: usize,
+    disposition: crate::ShadowDisposition,
+    write: unsafe extern "C" fn(*mut (), usize),
+    data: usize,
+) -> bool {
+    let _irq = IrqGuard::new();
+    if KERNEL_SCHEDULER.load(Ordering::Acquire).is_null() {
+        return false;
+    }
+    crate::current::SHADOW_POOL.dispose(
+        crate::TrapId(trap_id),
+        disposition,
+        |task| unsafe { write(task, data) },
+        |task, priority| get_kernel_scheduler().push_shadow(task, priority),
+    )
 }
 
 /// OS 为 cpu_id 创建一个运行 trap_handler 的内核任务后登记。
@@ -670,7 +1001,10 @@ pub extern "C" fn register_trap_handler(cpu_id: usize, task: *mut ()) -> bool {
     }
     let _irq = IrqGuard::new();
     // C9-01 审核：与 idle/K 登记成套检查，避免不同特殊角色共享上下文。
-    if crate::current::IDLE_TASKS.contains(task) || crate::current::SHADOW_TASKS.contains(task) {
+    if crate::current::IDLE_TASKS.contains(task)
+        || crate::current::SHADOW_TASKS.contains(task)
+        || crate::current::SHADOW_POOL.contains(task)
+    {
         return false;
     }
     // C7-03 审核：此时已关中断，再读一次得到“关闭”状态，首次/后续线程恢复均不打开 IRQ。
@@ -690,6 +1024,10 @@ pub extern "C" fn complete_trap(task: *const (), is_shadow: bool) -> bool {
         return false;
     }
     let _irq = IrqGuard::new();
+    // RF-05：池化 K 必须用带代际编号的完成接口；旧裸指针接口不能识别迟到完成。
+    if crate::current::SHADOW_POOL.contains(task) {
+        return false;
+    }
     // C9-04 审核：idle 外部中断条目没有完成目标；自身异常交给 OS，不走普通完成发布。
     if crate::current::IDLE_TASKS.contains(task) {
         return false;
@@ -717,9 +1055,14 @@ pub extern "C" fn trap_handler(_reserved: *const ()) {
     let queue = &crate::current::TRAP_WAIT_QUEUES[cpu];
     loop {
         if let Some(item) = crate::trap_handler::next_or_wait(queue, handler) {
+            // RF-05：在 handle/委派可能使 K 立即恢复之前捕获周期；不在完成时拿旧地址反查。
+            let id = item.task.map_or(crate::TrapId(0), |task| crate::current::SHADOW_POOL.trap_for(task.to_ptr()));
             // C7-06 审核：不判断业务原因/不切 vspace；0/1/-1 和释放责任由统一消费函数处理。
             crate::trap_handler::handle_item(item, |task, is_shadow| {
-                complete_trap(task, is_shadow)
+                if id.0 != 0 {
+                    crate::current::SHADOW_POOL.complete(id, crate::ShadowDisposition::Resume,
+                        |_| {}, |task, priority| get_kernel_scheduler().push_shadow(task, priority))
+                } else { complete_trap(task, is_shadow) }
             });
         } else {
             // C7-05 审核：不重写 action，保留查空后到达的 Yield；上下文交接沿用 thread_entry。
@@ -733,7 +1076,8 @@ pub extern "C" fn trap_handler(_reserved: *const ()) {
     }
 }
 
-/// OS 使用 idle_entry 创建 pid=0、Ready/Thread 内核任务后，在启动调度前登记。
+/// OS 使用 idle_entry 创建 pid=0、Ready 的内核任务后，在启动调度前登记。
+/// C9-08 审核：同步入口初始 Thread；也允许 Future 包装该不返回入口、初始 Coroutine。
 /// C9-01 审核：每 CPU 唯一、不能与 K/handler 重叠；有效未入队对象保活到 CPU 下线。
 /// 启动阶段串行登记，不提供注销；用户映射/非法参数/重复登记返回 false。
 #[cfg(feature = "vdso_only")]
@@ -744,6 +1088,7 @@ pub extern "C" fn register_idle_task(cpu_id: usize, task: *mut ()) -> bool {
     }
     let _irq = IrqGuard::new();
     if crate::current::SHADOW_TASKS.contains(task)
+        || crate::current::SHADOW_POOL.contains(task)
         || crate::current::TRAP_HANDLERS.cpu_for(task).is_some()
     {
         return false;
@@ -751,13 +1096,15 @@ pub extern "C" fn register_idle_task(cpu_id: usize, task: *mut ()) -> bool {
     crate::current::IDLE_TASKS.register(cpu_id, task, IrqVirtImpl::disable())
 }
 
-/// 本 CPU 没有合格工作时的内核入口；OS 为它创建 Thread，并通过 register_idle_task 登记。
-/// C9-03/06 审核：首次包装在真实任务栈上调用 resume_current_thread 后进入此函数。
+/// 本 CPU 没有合格工作时的内核入口；OS 创建任务后通过 register_idle_task 登记。
+/// C9-03/08 审核：Thread 首次包装先调用 resume_current_thread；Coroutine 初次 poll
+/// 直接进入本函数，不要求独立栈。内部让权/中断后恢复原 Thread/Trap，不重复 poll。
 /// 无资源锁跨等待；不发送 IPI，OS 必须保持可唤醒的定时源有效。自身不可发起业务等待或退出。
 #[cfg(feature = "vdso_only")]
 #[unsafe(no_mangle)]
 pub extern "C" fn idle_entry() -> ! {
-    crate::main_loop::idle_loop()
+    // C9-09 审核：等待循环属于 idle 任务内部，main_loop 只负责调度交接。
+    crate::idle::idle_loop()
 }
 
 /// 获取当前任务指针
@@ -844,6 +1191,7 @@ pub extern "C" fn current_task_waker() -> core::task::Waker {
 #[cfg(feature = "vdso_only")]
 #[unsafe(no_mangle)]
 pub extern "C" fn park_current() {
+    crate::schedule::user::enter(); // RF-06：显式交接保护，不持 RAII guard 跨 resched。
     // C2-12 审核：不能在此写 JustBlock，否则会覆盖登记后、停车前收到的 Yield。
     // IRQ 状态与 yield_now 相同，显式跨 resched 保存，不持局部 guard 跨任务切换。
     let state = IrqVirtImpl::disable();
@@ -872,12 +1220,15 @@ pub extern "C" fn park_current() {
 pub extern "C" fn resume_current_thread() {
     crate::main_loop::reap_stacks();
     IrqVirtImpl::restore(get_current_task().get_irq_state());
+    // RF-06：首次 Thread/恢复的最后一个调度步骤，公布业务身份后结束保护。
+    crate::schedule::user::start_current_task();
 }
 
 /// 线程让出
 #[cfg(feature = "vdso_only")]
 #[unsafe(no_mangle)]
 pub extern "C" fn yield_now() {
+    crate::schedule::user::enter(); // RF-06：在 IRQ/CPU/Task 回调之前建立保护。
     // C1 审核：先 disable 再取当前任务；切换跨越函数执行，不能依赖局部 guard 析构。
     // 依据：doc/design/irq-interface.md「resched 与 take_current_stack」。
     let state = IrqVirtImpl::disable();
@@ -926,6 +1277,7 @@ async_api!(yield_now_async, YieldFuture, yield_poll);
 #[cfg(feature = "vdso_only")]
 #[unsafe(no_mangle)]
 pub extern "C" fn exit() {
+    crate::schedule::user::enter(); // RF-06：不返回，保护交给 thread_entry 和下一执行者。
     // C1 审核：退出路径不返回；先保护当前任务，并显式保存状态，不等待 guard 析构。
     // 依据：doc/design/irq-interface.md「resched 与 take_current_stack」。
     let state = IrqVirtImpl::disable();
@@ -1020,7 +1372,7 @@ fn deliver_shared_wake(pending: &mut PendingSharedWake) -> isize {
                 .send(
                     get_vvar_data!(PROCESS_INFO_TABLE),
                     pid,
-                    ReceiveEntry { task, data },
+                    ReceiveEntry::direct(task, data),
                     priority,
                 )
                 .map_err(|(error, _)| error)
@@ -1088,6 +1440,7 @@ pub extern "C" fn block_queue_count() -> usize {
 #[cfg(feature = "vdso_only")]
 #[unsafe(no_mangle)]
 pub extern "C" fn alloc_block_queue() -> u32 {
+    let _irq = IrqGuard::new(); // RF-06：补齐没有保护的本地登记入口。
     BLOCK_QUEUES.alloc().unwrap_or(u32::MAX)
 }
 
@@ -1111,6 +1464,7 @@ pub extern "C" fn free_block_queue(id: u32) -> bool {
 #[cfg(feature = "vdso_only")]
 #[unsafe(no_mangle)]
 pub extern "C" fn current_block_queue_ptr(id: u32) -> *const () {
+    let _irq = IrqGuard::new(); // RF-06：与其它本域查询使用相同嵌套规则。
     match BLOCK_QUEUES.get(id) {
         Some(queue) => queue as *const _ as *const (),
         None => core::ptr::null(),
@@ -1149,6 +1503,7 @@ pub extern "C" fn block_queue_len(id: u32) -> usize {
 #[cfg(feature = "vdso_only")]
 #[unsafe(no_mangle)]
 pub extern "C" fn block(id: u32) {
+    crate::schedule::user::enter(); // RF-06：显式保存/切栈，恢复包装才释放保护。
     // C1 审核：先 disable 再读取当前任务；显式保存 IRQ 状态跨越阻塞/恢复过程。
     // 依据：doc/design/irq-interface.md「resched 与 take_current_stack」。
     let state = IrqVirtImpl::disable();

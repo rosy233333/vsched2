@@ -163,6 +163,20 @@ impl BlockQueues {
             false
         }
     }
+
+    // RF-07：调用方已结清唤醒源并持目标状态锁；移除等待者不产生一次额外通知。
+    pub(crate) fn remove_task(&self, target: *const ()) {
+        for queue in &self.queues {
+            let mut inner = queue.state.lock();
+            if let Some(index) = inner.tasks.iter().position(|task| task.to_ptr() == target) {
+                inner.tasks.swap_remove_front(index);
+                if inner.notifications != PERMANENT_RELEASE {
+                    inner.notifications += 1;
+                }
+                return;
+            }
+        }
+    }
 }
 
 /// 一条阻塞队列。
@@ -311,12 +325,13 @@ impl BlockQueue {
 
 /// 把任务放回它所属的就绪队列，返回是否成功。
 ///
-/// 通过调用vDSO的`push_task`接口完成，因此不依赖调度器实例。
+/// 内部已取得唯一发布权，不重进会检查专属角色的公开接口。
 /// C2-07 审核：可持任务状态锁发布 Ready；不得持阻塞队列锁，避免锁序反转。
 #[cfg(feature = "vdso_only")]
 fn push_ready(task: &'static TaskVirtImpl) -> bool {
-    use crate::push_task;
-    push_task(task.to_ptr())
+    // RF-05：K/idle 不允许进入本地阻塞队列；合法出队可直接发布，
+    // 避免持状态锁时再取 K 登记锁，与池化完成的锁序相反。
+    crate::current::publish_ready_owned(task)
 }
 
 /// 把任务置为`Ready`并放回就绪队列。

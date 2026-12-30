@@ -173,6 +173,10 @@ applies_to:
 
 ## 当前状态
 
+- C9 补修见 [C9 实施记录](c9-idle.md#本次补修验证)：支持初始 Coroutine、idle 等待循环迁入 idle.rs、trap 入口提前清 sleeping；两种入口和 retired-stack 回归均通过，StarryOS SA2 成套重建回归通过，仍不宣称用户/K 或真实 SMP 已验收。
+
+- C8 延迟栈回收补修见 [C8 补修记录](c8-stack-followups.md)：针对 trap 恢复后 poll 返回遗漏回收，补齐确定安全点，保留单槽断言；新增 timer/sret 四分支回归，不等待 StarryOS 用户路径完成，也不改变 ABI 或 K 绑定策略。
+
 - C10 已提供代码供审核，见 [C10 实施记录](c10-lifecycle.md)：主次核一次性启动、构造后发布进程、只读 user_init、正常 process_drop 的可见残留检查及单次 VSpace 登记引用释放。66 项累计主机测试、RV64 单核/四核配置、x86_64 接口、完整 vDSO/生成 API 和最小内核生命周期通过；CPU_NUM=1/4 的 QEMU 各仅一个 hart。新增 occupied 改变 VVAR 布局，需成套重建；未实现强制退出/外部取消，也未替代 OS 验收。
 
 - C9 已提供代码供审核，见 [C9 实施记录](c9-idle.md)：OS 创建并登记 per-CPU idle，模块选择/等待/恢复，idle 与 K 不入普通队列；旧等待槽已删除，VVAR 需重建。60 项累计主机测试、vDSO/生成接口通过；同一最小内核 CPU_NUM=1/4 均验证最终复查撤销睡眠、idle Thread 恢复、两轮定时 trap/handler/sret 和工作重新被选择，各只运行一个 hart。正式设计和 OS 契约待审核后统一同步，不提前宣告完整 OS 或多核验收通过。

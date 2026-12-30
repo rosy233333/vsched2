@@ -139,6 +139,22 @@ impl SharedBlockQueues {
         })
     }
 
+    // RF-07：取消的是唯一服务等待者，不取消其他生产者已提交的请求或账目。
+    // 已移入 PendingSharedWake 的引用必须由通信侧先排空，不能仅查本表证明无人引用。
+    #[cfg(any(feature = "vdso_only", test))]
+    pub(crate) fn remove_waiter(&self, pid: usize, task: *const ()) -> Result<(), SharedError> {
+        for slot in &self.queues {
+            let mut queue = slot.state.try_lock().ok_or(SharedError::Busy)?;
+            if queue.waiter.is_some_and(|waiter| waiter.pid == pid && waiter.task.cast_const() == task) {
+                assert_eq!(queue.messages, -1);
+                queue.waiter = None;
+                queue.messages = 0;
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
     fn slot(&self, id: u32) -> Result<&SharedSlot, SharedError> {
         if !is_shared(id) || id == u32::MAX {
             return Err(SharedError::InvalidQueue);
@@ -285,5 +301,5 @@ impl Default for SharedBlockQueues {
 
 // C5-13 审核：继续使用同一主机测试入口，覆盖共享等待、提前通知、计数与失败重投。
 #[cfg(test)]
-#[path = "../../scripts/code-check/c5-shared-tests.rs"]
+#[path = "../../scripts/code-check/host/shared_queue.rs"]
 mod tests;

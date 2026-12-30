@@ -28,3 +28,5 @@ vdso_helper = { git = "https://github.com/rosy233333/vdso_crate_template.git", r
 
 [features]
 vdso_only = []
+# RF-06：只供同仓最小内核检查真实入口汇编；正常 so/OS 构建不启用。
+code-check = []

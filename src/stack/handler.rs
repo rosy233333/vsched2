@@ -100,6 +100,9 @@ pub struct StackHandler {
     pub(crate) trap_stack: Option<&'static mut StackVirtImpl>,
     // C8-08 审核：内核只访问本槽标量；用户入场后才把 object 转成所属域引用。
     pub(crate) entry_stack: Option<crate::UserStack>,
+    // RF-05：恢复暂停现场时保留本核尚未使用的入口空栈；回到用户域后再回池。
+    // 内核只移动固定布局值，不执行用户栈方法，也不把暂停业务栈放入 retired。
+    spare_entry: Option<crate::UserStack>,
     // C8-04 审核：活动空栈先挂在此处，实际离栈后才回收到 free_stacks。
     retired_stack: Option<&'static mut StackVirtImpl>,
 }
@@ -116,6 +119,7 @@ impl StackHandler {
             current_stack: None,
             trap_stack: None,
             entry_stack: None,
+            spare_entry: None,
             retired_stack: None,
         }
     }
@@ -169,6 +173,41 @@ impl StackHandler {
         if let Some(stack) = self.retired_stack.take() {
             self.dealloc_stack(stack);
         }
+        // RF-05：只有本域执行的回收入口调用；这是未运行过的入口空栈，不是当前续体栈。
+        if let Some(entry) = self.spare_entry.take() {
+            let stack = unsafe { StackVirtImpl::from_mut(entry.object as *mut ()) };
+            self.dealloc_stack(stack);
+        }
+    }
+
+    /// RF-05：受控区间外已暂停，内核只转移描述符值；不解引用用户 Stack 或读写栈内容。
+    pub(crate) fn suspend_shadow(&mut self, expected: usize) {
+        assert!(self.entry_stack.is_none() && self.retired_stack.is_none());
+        let actual = self.current_object();
+        assert_eq!(actual, expected, "captured stack differs from active user stack");
+        self.current_stack.take();
+    }
+
+    // RF-05：只读描述符地址值，不调用用户 Stack vtable；用于原核完整捕获。
+    pub(crate) fn current_object(&self) -> usize {
+        self.current_stack.as_ref().map_or(0, |s| &**s as *const _ as usize)
+    }
+
+    /// RF-05：目标核无其它用户续体运行，恢复用户 current_stack 的所有权记录，不调用其方法。
+    pub(crate) fn restore_shadow(&mut self, object: usize) {
+        assert!(self.current_stack.is_none() && self.retired_stack.is_none());
+        // RF-05：sret 后可能尚未来得及执行本域 reap 就再次 trap；已有空入口仍可保留，
+        // 不能把“未执行用户回收”当作另一条活跃业务栈，更不能覆盖而泄漏。
+        if self.entry_stack.is_some() {
+            assert!(self.spare_entry.is_none());
+            self.spare_entry = self.entry_stack.take();
+        }
+        self.current_stack = (object != 0).then(|| unsafe { StackVirtImpl::from_mut(object as *mut ()) });
+    }
+
+    // RF-05：再次普通入场时复用尚未执行的入口空栈，避免连续 trap 累积额外槽位。
+    pub(crate) fn reuse_spare_entry(&mut self) {
+        if self.entry_stack.is_none() { self.entry_stack = self.spare_entry.take(); }
     }
 
     // C8-08 审核：只在目标用户域调用，核验内核传来的入口记录后接管对象。
@@ -297,6 +336,9 @@ impl StackHandler {
     /// 参数：
     /// - `thread_stack`: 代表线程栈，如果为 None，则不设置当前栈，否则将当前栈设置为 thread_stack。
     /// - `stack_status`: 代表当前栈的状态，0为空栈，1为非空栈。
+    // C8-14 审核：没有活动调用者；旧实现仅改 current_stack 就回收旧栈，未证明离栈。
+    // 停用保留供审核，新的恢复路径统一由 main_loop::run_task 交接 retired。
+    #[cfg(any())]
     pub(crate) fn get_thread_stack(
         &mut self,
         thread_stack: Option<&'static mut StackVirtImpl>,

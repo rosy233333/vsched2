@@ -13,6 +13,8 @@ use crate::interface::{Irq, IrqVirtImpl};
 /// yield/block/exit 和调度循环必须显式保存状态，不能依赖此 guard 的 Drop。
 #[must_use = "IRQ guard 必须持有到临界区结束"]
 pub(crate) struct IrqGuard {
+    // RF-06：先建立保护才调用 IRQ/CPU vtable；字段最后析构，晚于 restore。
+    region: crate::schedule::user::UserRegion,
     // C1 审核：状态只保存并原样返回；标记使 guard 不能跨线程传递，且不增加运行时开销。
     state: usize,
     _local: PhantomData<*mut ()>,
@@ -20,8 +22,10 @@ pub(crate) struct IrqGuard {
 
 impl IrqGuard {
     pub(crate) fn new() -> Self {
+        let region = crate::schedule::user::UserRegion::new();
         // C1 审核：注册好的当前域实现负责 disable，不在开中断时读取 IN_KERNEL。
         Self {
+            region,
             state: IrqVirtImpl::disable(),
             _local: PhantomData,
         }
@@ -37,5 +41,5 @@ impl Drop for IrqGuard {
 
 // C2-11 审核：测试实现统一在 scripts/code-check，仍使用私有模块测试能力。
 #[cfg(test)]
-#[path = "../scripts/code-check/c1-irq-tests.rs"]
+#[path = "../scripts/code-check/host/irq.rs"]
 mod tests;

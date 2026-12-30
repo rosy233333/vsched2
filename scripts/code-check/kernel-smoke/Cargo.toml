@@ -1,0 +1,26 @@
+[package]
+name = "kernel-smoke"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+vsched2 = { path = "../../..", features = ["vdso_only"] }
+
+# C9-07 审核：同一最小内核可选 idle/定时 trap 场景，默认仍保留 C8 协作式回归。
+[features]
+idle = []
+# C9-11：复用相同 idle/定时路径，只把首次入口改为 Coroutine，不预分配 idle 线程栈。
+idle-coroutine = ["idle"]
+# C10-07：先执行生命周期 API 核验，再走已验证的 idle/定时路径。
+lifecycle = ["idle", "vsched2/code-check"]
+# C8-15：复用已有 timer/sret 测试 OS，专测恢复中的 poll 返回和下一次退休。
+retired-stack = ["idle"]
+
+[profile.dev]
+panic = "abort"
+opt-level = 2
+
+[profile.release]
+panic = "abort"
+opt-level = 2

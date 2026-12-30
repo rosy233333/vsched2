@@ -21,6 +21,15 @@ const EMPTY_SUMMARY: usize = PRIORITY_LEVELS;
 pub(crate) struct ReceiveEntry {
     pub(crate) task: *mut (),
     pub(crate) data: u64,
+    // RF-03：epoch=0 为旧保活指针协议；非零时 task 仅编码 serial，绝不解引用。
+    pub(crate) epoch: usize,
+}
+
+impl ReceiveEntry {
+    pub(crate) fn direct(task: *mut (), data: u64) -> Self { Self { task, data, epoch: 0 } }
+    pub(crate) fn registered(token: crate::NotifyToken, data: u64) -> Self {
+        Self { task: token.serial as *mut (), data, epoch: token.epoch }
+    }
 }
 
 /// C5-04 审核：标量错误码供 C ABI 使用，失败时调用方保留原通知和重试责任。
@@ -104,6 +113,8 @@ impl ReceiveQueue {
 
     // C5-01 审核：每次成功 CAS 只取得一个空槽；绝不为满队列分配额外节点。
     fn reserve(&self) -> Result<usize, ()> {
+        // RF-01 / TODO(Q-083)：预留者暂停会挡住后续已发布项；必须保证其有机会恢复。
+        // 不承诺系统级 lock-free，不在消费者处跳过空洞或等待被暂停的生产者。
         let mut position = self.tail.load(Ordering::Relaxed);
         loop {
             let slot = &self.entries[position & (RECEIVE_QUEUE_SIZE - 1)];
@@ -130,6 +141,7 @@ impl ReceiveQueue {
 
     // C5-02 审核：仅 reserve 成功者调用一次；先计入摘要，再发布可读槽。
     fn publish(&self, position: usize, entry: ReceiveEntry, priority: isize) {
+        // RF-01 / TODO(Q-083)：只有本次 reserve 的生产者能完成发布；不能取消后丢弃槽位。
         let encoded_priority = (priority - HIGHEST_PRIORITY) as usize;
         self.priority_state
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
@@ -174,8 +186,16 @@ pub(crate) struct ReceiveConsumer<'a> {
 }
 
 impl ReceiveConsumer<'_> {
+    /// RF-03：消费前复查本域登记是否可领取，Busy 时保留队头；不能先弹出再丢通知。
+    pub(crate) fn peek(&self) -> Option<ReceiveEntry> {
+        let position = self.queue.head.load(Ordering::Relaxed);
+        let slot = &self.queue.entries[position & (RECEIVE_QUEUE_SIZE - 1)];
+        if slot.sequence.load(Ordering::Acquire) != position.wrapping_add(1) { return None; }
+        Some(unsafe { (*slot.entry.get()).assume_init_read() })
+    }
     /// 暂未发布的队头返回 None；不能据此直接认定队列已排空。
     pub(crate) fn try_pop(&mut self) -> Option<ReceiveEntry> {
+        // RF-01 / TODO(Q-083)：None 也可能是队头尚未发布，不等于排空/可销毁。
         let position = self.queue.head.load(Ordering::Relaxed);
         let slot = &self.queue.entries[position & (RECEIVE_QUEUE_SIZE - 1)];
         if slot.sequence.load(Ordering::Acquire) != position.wrapping_add(1) {
@@ -238,6 +258,7 @@ impl ReceiveQueues {
         entry: ReceiveEntry,
         priority: isize,
     ) -> Result<(), (SendError, ReceiveEntry)> {
+        // RF-01 / TODO(Q-085)：VVAR 全局可写，合法调用依靠保活/登记协议，不提供恶意进程隔离。
         // C5-04 审核：只查共享有效位，不从 task 指针猜 pid/priority，也不访问目标 Scheduler。
         let Some(process) = processes.table.get(pid).filter(|_| pid != 0) else {
             return Err((SendError::InvalidProcess, entry));
@@ -257,5 +278,5 @@ impl Default for ReceiveQueues {
 
 // C5-07 审核：测试沿用统一目录及一次 cargo test，不映射真实 VVAR。
 #[cfg(test)]
-#[path = "../../scripts/code-check/c5-receive-tests.rs"]
+#[path = "../../scripts/code-check/host/receive_queue.rs"]
 mod tests;

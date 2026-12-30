@@ -203,15 +203,25 @@ impl ProcessInfoTable {
         current: usize,
         receives: &super::receive_queue::ReceiveQueues,
     ) -> Option<(usize, isize)> {
+        self.highest_prio_with_kernel(current, receives, None)
+    }
+
+    // RF-04：池化 K 的资格与 CPU 有关，只替换本轮内核摘要；用户域仍只读共享标量。
+    pub(crate) fn highest_prio_with_kernel(
+        &self, current: usize, receives: &super::receive_queue::ReceiveQueues,
+        kernel_priority: Option<isize>,
+    ) -> Option<(usize, isize)> {
         let mut best = None;
         for (pid, process) in self.table.iter().enumerate() {
             if !process.valid.load(Ordering::Acquire) {
                 continue;
             }
-            let priority = process
+            let priority = if pid == 0 && kernel_priority.is_some() {
+                kernel_priority.unwrap()
+            } else { process
                 .highest_prio
                 .load(Ordering::Acquire)
-                .min(receives.get(pid).unwrap().hightest_priority());
+                .min(receives.get(pid).unwrap().hightest_priority()) };
             if priority > crate::LOWEST_PRIORITY || !process.valid.load(Ordering::Acquire) {
                 continue;
             }
